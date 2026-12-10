@@ -1,0 +1,23 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/hushmic-denoiser",
+    "crates/hushmic-core",
+    "crates/hushmic-shm",
+    "crates/dpdfnet-ladspa",
+    "crates/hushmic",
+]
+exclude = [
+    "vendor/smithay-clipboard",
+]
+
+[workspace.package]
+edition = "2021"
+license = "MIT OR Apache-2.0"
+version = "1.0.0"
+
+[profile.release]
+strip = true
+
+[patch.crates-io]
+smithay-clipboard = { path = "vendor/smithay-clipboard" }

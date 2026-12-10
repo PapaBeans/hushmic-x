@@ -1,0 +1,706 @@
+//! Windows CLI and GUI entrypoint (`main()`), sharing `hushmic` UI, config,
+//! CLI help, and pure-Rust file cleaning with the Linux build.
+
+use std::io::Write;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+use eframe::egui;
+use hushmic::appstate::{Action, AppState, Page, TrayHost};
+use hushmic::config::Config;
+use hushmic::config_cli;
+use hushmic::platform::desktop::{DesktopWindow, Instance, Tray, TrayAction, TrayMic, TraySnapshot};
+use hushmic::platform::runtime::{RuntimeOptions, WindowsRuntime};
+use hushmic::platform::{self, audio::devices};
+use hushmic::window::{self, Link, WinHost};
+use hushmic::windowstate;
+
+pub fn main() {
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+
+    if args.len() > 1 && args[0] == "clean" && args[1] == "--worker" {
+        std::process::exit(hushmic::files::worker::main(&args[2..]));
+    }
+
+    match help_request(&args) {
+        Help::None => {}
+        Help::Text(text) => {
+            let _ = std::io::stdout().write_all(text.as_bytes());
+            return;
+        }
+        Help::Unknown(msg) => {
+            eprintln!("{msg}");
+            std::process::exit(1);
+        }
+    }
+
+    if matches!(args.as_slice(), [v] if v == "-V" || v == "version") {
+        args = vec!["--version".into()];
+    }
+
+    if args.first().is_some_and(|a| a == "clean") {
+        std::process::exit(hushmic::files::cli::main(&args[1..]));
+    }
+
+    if args.first().is_some_and(|a| a == "open-files") {
+        std::process::exit(hushmic::files::cli::open_files(&args[1..]));
+    }
+
+    if args.first().is_some_and(|a| a == "devices") {
+        let (code, out) = cli_devices(&args);
+        emit_cli_and_exit(code, &out);
+    }
+
+    if args.first().is_some_and(|a| a == "config") {
+        let (code, out) = cli_config(&args);
+        emit_cli_and_exit(code, &out);
+    }
+
+    if args.as_slice() == ["cable-status"] {
+        match devices::cable_health() {
+            devices::CableHealth::Ready(_) => {
+                let _ = std::io::stdout().write_all(b"ready\n");
+                std::process::exit(0);
+            }
+            devices::CableHealth::NotInstalled => {
+                let _ = std::io::stdout().write_all(b"not-installed\n");
+                std::process::exit(1);
+            }
+            devices::CableHealth::Error(e) => {
+                eprintln!("{e}");
+                std::process::exit(2);
+            }
+            devices::CableHealth::RegisteredNoPair => {
+                let _ = std::io::stdout().write_all(b"registered-no-pair\n");
+                std::process::exit(3);
+            }
+        }
+    }
+
+    if matches!(
+        args.first().map(String::as_str),
+        Some(
+            "status"
+                | "mode"
+                | "toggle"
+                | "unmute-to"
+                | "quit"
+                | "watch"
+                | "refresh"
+                | "retry"
+                | "shortcuts"
+                | "miccheck"
+                | "notice"
+                | "profile"
+        )
+    ) || (cfg!(feature = "speakers") && args.first().is_some_and(|s| s == "speakers"))
+    {
+        cli_control_and_exit(&args);
+    }
+
+    if args.first().map(String::as_str) == Some("--window") {
+        let opts = match window::parse_args(&args[1..]) {
+            Ok(o) => o,
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        };
+        window::set_panic_exits();
+        let result = window::run(opts, hushmic::pages::layer);
+        let code = window::exit_code(&result, window::first_frame_shown());
+        if let Err(e) = &result {
+            eprintln!("hushmic: the window failed: {e}");
+            std::process::exit(code);
+        }
+        return;
+    }
+
+    let tray_mode = args.iter().any(|a| a == "--tray");
+    let headless = args.iter().any(|a| a == "--headless");
+    let enable_once = args.iter().any(|a| a == "--enable-once");
+    let version = args.iter().any(|a| a == "--version");
+    let doctor = args.iter().any(|a| a == "--doctor");
+    let open_setup = args.iter().any(|a| a == "--setup");
+    const KNOWN_FLAGS: [&str; 6] = [
+        "--tray",
+        "--headless",
+        "--enable-once",
+        "--version",
+        "--doctor",
+        "--setup",
+    ];
+    if let Some(msg) = flags_problem(&args, &KNOWN_FLAGS) {
+        eprintln!("{msg}");
+        std::process::exit(1);
+    }
+
+    if version {
+        let paths = platform::Paths::resolve();
+        let out = format!(
+            "hushmic {}\nconfig: {}\nmodels: {}\nonnxruntime: {}\n",
+            env!("CARGO_PKG_VERSION"),
+            Config::path().display(),
+            paths.model_dir.display(),
+            paths.dylib.display(),
+        );
+        let _ = std::io::stdout().write_all(out.as_bytes());
+        return;
+    }
+
+    if doctor {
+        let (report, healthy) = platform::doctor_report();
+        let _ = std::io::stdout().write_all(report.as_bytes());
+        std::process::exit(if healthy { 0 } else { 1 });
+    }
+
+    if let Err(e) = platform::desktop::register_app_id() {
+        eprintln!("[hushmic] warning: AppUserModelID registration failed: {e}");
+    }
+
+    let instance = match Instance::acquire(open_setup) {
+        Ok(Some(inst)) => inst,
+        Ok(None) => {
+            if tray_mode || headless || enable_once {
+                eprintln!("hushmic is already running");
+                std::process::exit(3);
+            }
+            return;
+        }
+        Err(e) => {
+            eprintln!("hushmic: single-instance initialization failed: {e}");
+            std::process::exit(1);
+        }
+    };
+
+    let cfg = Config::load();
+    let ui = windowstate::at_start(windowstate::load(), Config::path().is_file());
+    let enable_tray = cfg.tray && !headless;
+    let tray_host = if enable_tray {
+        TrayHost::Registered
+    } else {
+        TrayHost::Disabled
+    };
+
+    let rt_opts = RuntimeOptions {
+        headless,
+        tray_host,
+        probe_audio: true,
+        persist: true,
+        files_cache_dir: None,
+    };
+    let initial_state = WindowsRuntime::initial_state(&cfg, &ui, &rt_opts);
+    let ctx_cell: Arc<OnceLock<egui::Context>> = Arc::new(OnceLock::new());
+    let wake = {
+        let cell = ctx_cell.clone();
+        move || {
+            if let Some(ctx) = cell.get() {
+                ctx.request_repaint_after(Duration::from_millis(1));
+            }
+        }
+    };
+    let (link, backend) = Link::in_process(initial_state.clone(), wake);
+    let mut rt_handle = match WindowsRuntime::start(cfg, ui, backend, rt_opts) {
+        Ok(h) => h,
+        Err(e) => {
+            eprintln!("hushmic: {e}");
+            std::process::exit(1);
+        }
+    };
+
+    let win_opts = window::Options {
+        size: initial_state.ui.size,
+        page: if open_setup {
+            Some(Page::FirstRun)
+        } else {
+            None
+        },
+        ..Default::default()
+    };
+
+    let host = WindowsUiHost {
+        instance,
+        desktop_window: None,
+        tray: None,
+        enable_tray,
+        window_visible: !tray_mode && !headless,
+        quit_flag: rt_handle.quit_signal(),
+        applied_initial_visibility: false,
+    };
+
+    window::set_panic_exits();
+    let asked = if open_setup {
+        Some(Page::FirstRun)
+    } else {
+        None
+    };
+    let result = window::run_with_link(
+        win_opts,
+        link,
+        asked,
+        ctx_cell,
+        Some(Box::new(host)),
+        hushmic::pages::layer,
+    );
+    rt_handle.shutdown();
+
+    let code = window::exit_code(&result, window::first_frame_shown());
+    if let Err(e) = &result {
+        eprintln!("hushmic: the window failed: {e}");
+        std::process::exit(code);
+    }
+    let _ = enable_once;
+}
+
+struct WindowsUiHost {
+    instance: Instance,
+    desktop_window: Option<DesktopWindow>,
+    tray: Option<Tray>,
+    enable_tray: bool,
+    window_visible: bool,
+    quit_flag: Arc<AtomicBool>,
+    applied_initial_visibility: bool,
+}
+
+impl WinHost for WindowsUiHost {
+    fn on_init(&mut self, cc: &eframe::CreationContext<'_>, link: &Link) {
+        let win = DesktopWindow::from_creation_context(cc);
+        self.desktop_window = win;
+        if let Err(e) = self.instance.start_listener(cc.egui_ctx.clone(), win) {
+            eprintln!("[hushmic] single-instance wakeup listener error: {e}");
+        }
+        if self.enable_tray {
+            let snap = link
+                .state()
+                .map(|s| tray_snapshot(&s, self.window_visible))
+                .unwrap_or_else(|| TraySnapshot {
+                    mode: hushmic::appstate::Mode::Off,
+                    model: hushmic::appstate::Model::Quality,
+                    strength: hushmic::appstate::Strength::Maximum,
+                    microphones: Vec::new(),
+                    selected_microphone: None,
+                    window_visible: self.window_visible,
+                    attention: None,
+                });
+            match Tray::spawn(snap, cc.egui_ctx.clone(), win) {
+                Ok(t) => self.tray = Some(t),
+                Err(e) => eprintln!("[hushmic] tray icon error: {e}"),
+            }
+        }
+    }
+
+    fn on_update(&mut self, ctx: &egui::Context, link: &Link, state: Option<&AppState>) -> bool {
+        if self.quit_flag.load(Ordering::Acquire) {
+            return false;
+        }
+        if !self.applied_initial_visibility {
+            self.applied_initial_visibility = true;
+            if !self.window_visible {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            }
+        }
+
+        if self.instance.take_show() {
+            self.window_visible = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            if let Some(win) = self.desktop_window {
+                win.restore();
+            }
+        }
+        if self.instance.take_setup() {
+            link.send(Action::UiFirstRun(Some(1)));
+            link.send(Action::UiPage(Page::FirstRun));
+        }
+
+        if let Some(tray) = self.tray.as_mut() {
+            if let Some(s) = state {
+                tray.publish(&tray_snapshot(s, self.window_visible));
+            }
+            while let Some(action) = tray.try_recv() {
+                match action {
+                    TrayAction::Show => {
+                        self.window_visible = true;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                        if let Some(win) = self.desktop_window {
+                            win.restore();
+                        }
+                    }
+                    TrayAction::Hide => {
+                        self.window_visible = false;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                        if let Some(win) = self.desktop_window {
+                            win.hide();
+                        }
+                    }
+                    TrayAction::Setup => {
+                        self.window_visible = true;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                        if let Some(win) = self.desktop_window {
+                            win.restore();
+                        }
+                        link.send(Action::UiFirstRun(Some(1)));
+                        link.send(Action::UiPage(Page::FirstRun));
+                    }
+                    TrayAction::Quit => {
+                        link.send(Action::FilesAskQuit);
+                    }
+                    TrayAction::SetMode(m) => link.send(Action::SetMode(m)),
+                    TrayAction::SetModel(m) => link.send(Action::SetModel(m)),
+                    TrayAction::SetStrength(s) => link.send(Action::SetStrength(s)),
+                    TrayAction::SelectMicrophone(mic) => link.send(Action::SelectMic(mic)),
+                }
+            }
+        }
+        true
+    }
+}
+
+fn tray_snapshot(s: &AppState, window_visible: bool) -> TraySnapshot {
+    TraySnapshot {
+        mode: s.mode,
+        model: s.sound.current.model,
+        strength: s.sound.current.strength,
+        microphones: s
+            .mic
+            .devices
+            .iter()
+            .filter(|d| d.present)
+            .map(|d| TrayMic {
+                id: d.name.clone(),
+                label: d.description.clone(),
+            })
+            .collect(),
+        selected_microphone: s.mic.selected.clone(),
+        window_visible,
+        attention: s.engine.error.clone(),
+    }
+}
+
+fn emit_cli_and_exit(code: i32, out: &str) -> ! {
+    if !out.is_empty() {
+        let text = if out.ends_with('\n') {
+            out.to_string()
+        } else {
+            format!("{out}\n")
+        };
+        if code == 0 {
+            let _ = std::io::stdout().write_all(text.as_bytes());
+        } else {
+            let _ = std::io::stderr().write_all(text.as_bytes());
+        }
+    }
+    std::process::exit(code);
+}
+
+fn cli_control_and_exit(args: &[String]) -> ! {
+    let words: Vec<&str> = args.iter().map(String::as_str).collect();
+    let cmd = words[0];
+    let valid = match words.as_slice() {
+        ["status"] | ["status", "--json"] => true,
+        ["mode"] | ["mode", "suppress" | "bypass" | "mute" | "off"] => true,
+        ["toggle", "mute" | "bypass"] => true,
+        ["unmute-to", "suppress" | "bypass"] => true,
+        ["quit"] | ["quit", "--force"] => true,
+        ["watch"] | ["refresh"] | ["retry"] | ["miccheck"] => true,
+        ["shortcuts", "setup"] => true,
+        ["notice", "hide", _] | ["notice", "hide", _, _] | ["notice", "show", _] => true,
+        ["profile", "reset", _] => true,
+        #[cfg(feature = "speakers")]
+        ["speakers"]
+        | ["speakers", "on" | "off"]
+        | ["speakers", "strength", _]
+        | ["speakers", "output", _] => true,
+        _ => false,
+    };
+    if !valid {
+        let msg = hushmic::cli_help::usage(cmd)
+            .unwrap_or_else(|| format!("hushmic: invalid arguments for '{cmd}'"));
+        emit_cli_and_exit(1, &msg);
+    }
+    if words == ["status", "--json"] {
+        let _ = std::io::stdout().write_all(b"{\"running\":false}\n");
+    }
+    eprintln!("hushmic is not running (start hushmic first)");
+    std::process::exit(2);
+}
+
+fn cli_devices(args: &[String]) -> (i32, String) {
+    let words: Vec<&str> = args.iter().map(String::as_str).collect();
+    match words.as_slice() {
+        ["devices"] | ["devices", "--json"] => {
+            let json = words.len() == 2;
+            let cfg = Config::load();
+            match devices::enumerate_microphones() {
+                Ok(mics) => (0, config_cli::render_devices(&mics, cfg.mic.as_deref(), json)),
+                Err(e) => (1, format!("hushmic: {e}")),
+            }
+        }
+        #[cfg(feature = "speakers")]
+        ["devices", "outputs"] | ["devices", "outputs", "--json"] => {
+            let json = words.len() == 3;
+            let cfg = Config::load();
+            let selected = cfg.speakers.as_ref().and_then(|s| s.output.as_deref());
+            match platform::audio::speaker_devices::SpeakerDevices::enumerate() {
+                Ok(devs) => {
+                    if json {
+                        let rows: Vec<_> = devs
+                            .physical_renders
+                            .iter()
+                            .map(|ep| {
+                                serde_json::json!({
+                                    "name": ep.id.0,
+                                    "description": ep.label,
+                                    "selected": selected == Some(ep.id.0.as_str()),
+                                })
+                            })
+                            .collect();
+                        (
+                            0,
+                            serde_json::to_string_pretty(&rows).unwrap_or_else(|_| "[]".into()),
+                        )
+                    } else {
+                        let mut out = String::new();
+                        for ep in &devs.physical_renders {
+                            let mark = if selected == Some(ep.id.0.as_str()) {
+                                "* "
+                            } else {
+                                "  "
+                            };
+                            out.push_str(&format!("{mark}{}\t{}\n", ep.id.0, ep.label));
+                        }
+                        (0, out)
+                    }
+                }
+                Err(e) => (1, format!("hushmic: {e}")),
+            }
+        }
+        _ => (1, hushmic::cli_help::usage("devices").unwrap_or_default()),
+    }
+}
+
+fn cli_config(args: &[String]) -> (i32, String) {
+    let words: Vec<&str> = args.iter().map(String::as_str).collect();
+    if words == ["config", "path"] {
+        return (0, Config::path().display().to_string());
+    }
+    let model_dir = platform::Paths::resolve().model_dir;
+    let cfg = Config::load();
+    let device = config_cli::offline_device(&cfg);
+    let res = match words.as_slice() {
+        ["config"] => config_cli::offline_get(&cfg, None, false, device.as_deref()),
+        ["config", "--json"] => config_cli::offline_get(&cfg, None, true, device.as_deref()),
+        ["config", "get", k] => {
+            config_cli::offline_get(&cfg, Some(k), false, device.as_deref())
+        }
+        ["config", "get", k, "--json"] => {
+            config_cli::offline_get(&cfg, Some(k), true, device.as_deref())
+        }
+        ["config", "set", "--defaults", k, rest @ ..] if !rest.is_empty() => {
+            config_cli::offline_set(k, &rest.join(" "), &model_dir, true)
+        }
+        ["config", "set", k, rest @ ..] if !rest.is_empty() && !k.starts_with("--") => {
+            config_cli::offline_set(k, &rest.join(" "), &model_dir, false)
+        }
+        _ => Err(hushmic::cli_help::usage("config").unwrap_or_default()),
+    };
+    match res {
+        Ok(s) => (0, s),
+        Err(e) => (1, e),
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum Help {
+    None,
+    Text(String),
+    Unknown(String),
+}
+
+fn help_request(args: &[String]) -> Help {
+    let is_help = |a: &String| a == "--help" || a == "-h";
+    let unknown = |w: &str| Help::Unknown(format!("hushmic: no command '{w}' (see hushmic --help)"));
+    match args {
+        [] => Help::None,
+        [h] if is_help(h) || h == "help" => Help::Text(usage_text()),
+        [h, cmd] if h == "help" => command_help(cmd).map_or_else(|| unknown(cmd), Help::Text),
+        [cmd, rest @ ..] if cmd == "clean" && rest.iter().any(is_help) => {
+            Help::Text(hushmic::files::cli::HELP.to_string())
+        }
+        [cmd, rest @ ..] if !cmd.starts_with('-') || cmd == "--window" => {
+            if rest.iter().any(is_help) {
+                command_help(cmd).map_or(Help::None, Help::Text)
+            } else {
+                Help::None
+            }
+        }
+        _ if args.iter().any(is_help) => Help::Text(usage_text()),
+        _ => Help::None,
+    }
+}
+
+fn flags_problem(args: &[String], known: &[&str]) -> Option<String> {
+    if let Some(a) = args.iter().find(|a| !known.contains(&a.as_str())) {
+        let what = if a.starts_with('-') {
+            "option"
+        } else {
+            "command"
+        };
+        return Some(format!(
+            "hushmic: unknown {what} '{a}' (see hushmic --help)"
+        ));
+    }
+    let mut modes: Vec<&str> = Vec::new();
+    for a in args {
+        if !modes.contains(&a.as_str()) {
+            modes.push(a);
+        }
+    }
+    (modes.len() > 1).then(|| {
+        format!(
+            "hushmic: {} can't be used together (one at a time)",
+            modes.join(" and ")
+        )
+    })
+}
+
+fn window_help() -> String {
+    let scenarios: Vec<&str> = hushmic::appstate::mock::Scenario::ALL
+        .iter()
+        .map(|s| s.word())
+        .collect();
+    let mut list = String::new();
+    let mut line = String::from(" ");
+    for w in scenarios {
+        if line.len() + 1 + w.len() > 78 {
+            list.push_str(&line);
+            list.push('\n');
+            line = String::from(" ");
+        }
+        line.push(' ');
+        line.push_str(w);
+    }
+    list.push_str(&line);
+    format!(
+        "{}\n\nThe window alone: the running HushMic opens it, and closing it\n\
+         leaves HushMic running. --mock shows a sample state instead (for\n\
+         screenshots), one of:\n{list}\n",
+        window::usage(),
+    )
+}
+
+fn usage_text() -> String {
+    let text = "usage: hushmic                 start the tray and open the window
+                               (an already-running instance opens it instead)
+       hushmic --tray          run the system-tray app (no window; autostart)
+       hushmic --headless      run without a tray icon or window
+       hushmic --enable-once   enable the mic until terminated
+       hushmic --window [--page PAGE] [--mock SCENARIO] [--size WxH]
+                    [--theme dark|light] [--reduced-motion]
+                               the window alone (--mock shows a sample state)
+       hushmic --version, -V   print the version and install paths
+       hushmic --doctor        print a diagnostics report (exits 1 on problems)
+       hushmic --help, -h      this text (COMMAND --help or help COMMAND: that
+                               command's own help)
+
+control:
+       hushmic status [--json]
+       hushmic mode [STATE]         suppress|bypass|mute|off
+       hushmic toggle mute|bypass
+       hushmic unmute-to suppress|bypass
+       hushmic quit [--force]
+       hushmic watch
+       hushmic refresh
+       hushmic retry
+       hushmic shortcuts setup
+       hushmic miccheck
+       hushmic notice hide APP [NAME] | show APP
+       hushmic profile reset DEVICE
+
+recordings:
+       hushmic open-files FILE|FOLDER… [-r]
+       hushmic clean FILE|FOLDER… [-r] [--strength gentle|medium|strong|maximum]
+                    [--model quality|light] [--track N|all] [--out DIR] [--json]
+                    [--quiet]
+
+settings:
+       hushmic config [--json]           every key = value
+       hushmic config get KEY [--json]
+       hushmic config set [--defaults] KEY VALUE
+       hushmic config path
+       hushmic devices [--json]          microphones usable as `mic`
+  keys: mic model attn_limit output_gain_db set_default autostart tray tray_icon
+        notifications inference voice_hold appearance
+
+exit codes: 0 ok, 1 usage error or failed, 2 not running (control commands),
+            3 already running (--tray, --headless, --enable-once)
+"
+    .to_string();
+    #[cfg(feature = "speakers")]
+    let text = text
+        .replace(
+            "       hushmic devices [--json]",
+            "       hushmic devices outputs [--json]  outputs usable as `speakers.output`
+       hushmic speakers [on|off]
+       hushmic devices [--json]",
+        )
+        .replace(
+            "        notifications inference voice_hold appearance\n",
+            "        notifications inference voice_hold appearance speakers.enabled speakers.output speakers.attn_limit\n",
+        );
+    text
+}
+
+fn command_help(cmd: &str) -> Option<String> {
+    match cmd {
+        "clean" => return Some(hushmic::files::cli::HELP.to_string()),
+        "open-files" => return Some(hushmic::files::cli::OPEN_FILES_HELP.to_string()),
+        "--window" => return Some(window_help()),
+        _ => {}
+    }
+    if let Some(h) = hushmic::cli_help::help(cmd) {
+        return Some(h);
+    }
+    let text = usage_text();
+    let mut lines: Vec<&str> = Vec::new();
+    let mut taking = false;
+    let mut keys = false;
+    for line in text.lines() {
+        let body = line.strip_prefix("usage: ").unwrap_or(line);
+        let t = body.trim_start();
+        if let Some(rest) = t.strip_prefix("hushmic ") {
+            taking = rest.split([' ', ',']).next() == Some(cmd);
+        } else if t.starts_with("keys:") {
+            keys = cmd == "config";
+            taking = false;
+        } else if !body.starts_with("        ") {
+            taking = false;
+            keys = false;
+        }
+        if taking {
+            lines.push(body.get(7..).unwrap_or(t));
+        } else if keys {
+            lines.push(body.get(2..).unwrap_or(t));
+        }
+    }
+    if lines.is_empty() {
+        return None;
+    }
+    let codes: Vec<&str> = text
+        .lines()
+        .skip_while(|l| !l.starts_with("exit codes:"))
+        .collect();
+    let mut out = String::from("usage:\n");
+    for l in lines {
+        out.push_str(&format!("  {l}\n"));
+    }
+    out.push('\n');
+    for l in codes {
+        out.push_str(l);
+        out.push('\n');
+    }
+    Some(out)
+}

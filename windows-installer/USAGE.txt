@@ -1,0 +1,52 @@
+HushMic for Windows
+
+After installation, use the setup guide to choose your Windows microphone
+and check that VB-CABLE is ready. Select Start HushMic when you are ready.
+In your calling or recording app, select CABLE Output as the microphone.
+Use Mute to silence the route and Stop to close it. To revisit the guide,
+select Setup guide on Live or HushMic Setup Guide from the Start menu.
+
+To raise the microphone level sent to VB-CABLE, open Settings, then
+Microphone settings, and adjust Output gain. The range is 0 to +24 dB.
+The setting starts at 0 dB and saves separately for each microphone.
+Speak at your normal and loudest levels while watching Output peak.
+If the clipping warning appears, lower Output gain.
+
+Closing the window hides HushMic from the taskbar when its tray icon is
+available. Choose Show HushMic in the tray menu to reopen the window.
+Choose Quit HushMic in that menu to exit the app and stop capture.
+
+To filter app playback, open Speakers. Choose a virtual playback cable and a
+physical speaker or headset, then turn on speaker cleaning. In the app you
+want to filter, select the virtual playback endpoint shown on the Speakers page
+as its output. To run Live and Speakers together, assign Speakers a different
+VB-Audio cable pair from the base cable used by Live.
+
+In Files, select an audio track to audition. For files with multiple tracks,
+review each track's Clean, Mix, Keep, or Omit setting before cleaning. Install
+FFmpeg and FFprobe and make them available on PATH for multitrack editing and
+for playback of formats such as MP3, AAC, Opus, and video audio.
+
+The denoiser requires the Microsoft Visual C++ 2015-2022 Redistributable x64.
+If setup warned that the runtime is missing, install it from the official
+Microsoft download before launching HushMic. See DEPENDENCIES.txt.
+
+To inspect diagnostics, VB-CABLE status, or CLI help, open PowerShell in this folder
+and run:
+
+  .\hushmic.exe --doctor
+  .\hushmic.exe cable-status
+  .\hushmic.exe --version
+  .\hushmic.exe --help
+
+The installer can optionally launch the official VB-Audio Pack 46 setup.
+If you skipped it or cancelled UAC, rerun the HushMic installer and select
+the optional VB-CABLE setup checkbox. Follow the vendor setup's instructions;
+VB-Audio says a restart is required to finalize driver installation.
+
+HushMic does not change Windows playback or recording defaults.
+Uninstalling HushMic leaves the shared VB-CABLE driver installed.
+
+VB-CABLE is donationware from VB-Audio. All participations are welcome:
+https://www.vb-cable.com/
+https://vb-audio.com/Services/licensing.htm

@@ -1,0 +1,20 @@
+HushMic Windows dependencies
+
+HushMic's live audio route uses the DPDFNet CPU denoiser by default. It needs
+Microsoft's Visual C++ 2015-2022 Redistributable for x64 to load ONNX Runtime.
+Some Windows systems already have a compatible runtime installed. The HushMic
+installer checks for the x64 runtime and shows a notice when it is not detected;
+it does not install or update system-wide Microsoft components.
+
+If needed, install the official x64 package from Microsoft before launching
+HushMic:
+https://aka.ms/vs/17/release/vc_redist.x64.exe
+
+The ONNX Runtime CPU DLL and the DPDFNet-8 ONNX model are bundled in the HushMic
+application's assets folder. Their license texts and ONNX Runtime third-party
+notices are installed under `licenses`.
+
+Files uses FFmpeg and FFprobe from PATH for broad audio/video playback,
+track discovery, and multitrack export. Install both from the same build and
+restart HushMic after updating PATH. The FFmpeg project lists Windows builds:
+https://ffmpeg.org/download.html#build-windows

@@ -1,0 +1,32 @@
+# Reproducible Ubuntu 22.04 (glibc 2.35) build & verification environment for
+# HushMic Linux binaries, test suite, and Debian package (.deb).
+FROM ubuntu:22.04
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    RUSTUP_HOME=/usr/local/rustup \
+    CARGO_HOME=/usr/local/cargo \
+    PATH=/usr/local/cargo/bin:$PATH \
+    PYTHON=python3.11
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    binutils \
+    build-essential \
+    ca-certificates \
+    curl \
+    dbus \
+    dpkg-dev \
+    file \
+    git \
+    libopus-dev \
+    libxcb-xkb1 \
+    libxkbcommon-x11-0 \
+    pkg-config \
+    python3.11 \
+    python3.11-venv \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+    | sh -s -- -y --default-toolchain stable --profile minimal --component clippy,rustfmt \
+    && cargo install cargo-deb --version 3.7.0 --locked
+
+WORKDIR /workspace

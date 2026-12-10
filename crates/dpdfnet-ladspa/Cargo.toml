@@ -1,0 +1,38 @@
+[package]
+name = "dpdfnet-ladspa"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]   # cdylib for the LADSPA .so; rlib for the test suites
+
+[features]
+# The native inference engine (hushmic-denoiser's feature of the same name):
+# on by default so every release build of the plugin carries it; which
+# engine runs is still decided per model at load time, with ONNX as the
+# fallback. `--no-default-features` builds an ONNX-only plugin.
+default = ["native"]
+native = ["hushmic-denoiser/native"]
+
+[target.'cfg(unix)'.dependencies]
+hushmic-core = { path = "../hushmic-core" }
+hushmic-denoiser = { path = "../hushmic-denoiser", version = "1.0.0" }
+ladspa = "0.3.4"
+hushmic-shm = { path = "../hushmic-shm" }
+rtrb = "0.4.0"
+libc = "0.2"
+
+[dev-dependencies]
+claxon = "0.4" # FLAC decode for the committed public parity fixture
+
+# Self-exec harness: the model paths and the ONNX Runtime commit are
+# process-global, so each host case runs in its own subprocess.
+[[test]]
+name = "host_light_model"
+harness = false
+
+# Self-exec too: the control file is mapped once per process.
+[[test]]
+name = "control_file"
+harness = false

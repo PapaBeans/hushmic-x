@@ -1,0 +1,39 @@
+# Rust build artifacts
+/target
+**/target
+
+# Local Windows toolchain cache
+/.windows-port-local/
+
+# Windows installer staging, toolchain cache, and compiled outputs
+/windows-installer/staging/
+/windows-installer/dist/
+/windows-installer/toolchain/
+
+# Bundled binary assets — provisioned locally via scripts/setup-assets*.ps1/.sh
+/assets/models/*.onnx
+/assets/models/*.weights.f32
+/assets/lib/*.so*
+/assets/lib/*.dll
+/assets/.windows-download-*/
+/tests/fixtures/*.wav
+
+# Release package outputs + provisioning scratch
+/dist
+/.venv-assets
+/.build-tools
+
+# Editor / OS cruft
+*.swp
+*~
+.DS_Store
+Thumbs.db
+
+# Generated demo media and build intermediates
+/docs/demo/build/
+/docs/demo/*.mp4
+.deploy-host
+/packaging/flatpak/ci-tree-manifest.yml
+
+# Python bytecode
+__pycache__/

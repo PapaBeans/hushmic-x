@@ -1,0 +1,260 @@
+[package]
+name = "hushmic"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Removes background noise from your microphone and your recordings"
+homepage = "https://hushmic.org"
+repository = "https://github.com/Fovty/hushmic"
+
+[[bin]]
+name = "hushmic"
+path = "src/main.rs"
+
+[dependencies]
+hushmic-core = { path = "../hushmic-core" }
+hushmic-denoiser = { path = "../hushmic-denoiser", version = "1.0.0", features = ["native"] }
+directories = "6"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "1"
+eframe = { version = "=0.33.3", default-features = false, features = ["accesskit", "glow", "default_fonts"] }
+raw-window-handle = "0.6"
+hound = "3.5.1"
+rustfft = "6.4.1"
+png = "0.18.1"
+ab_glyph = "0.2.32"
+i18n-embed = { version = "0.16.0", features = ["fluent-system", "desktop-requester"] }
+i18n-embed-fl = "0.10.1"
+rust-embed = "8.12.0"
+# "Clean a file": decoders for every format the page opens (pure Rust,
+# MPL-2.0) and the conversion to the engine's 48 kHz.
+symphonia = { version = "0.5.5", default-features = false, features = ["aac", "adpcm", "alac", "flac", "mp1", "mp2", "mp3", "pcm", "vorbis", "aiff", "caf", "isomp4", "mkv", "ogg", "wav"] }
+rubato = "0.16.2"
+# Opus input (Ogg, WebM, MKV) through libopus. Off by default (a plain
+# build needs no libopus; Opus files go through ffmpeg then); every package
+# builds with `--features hushmic/opus`.
+symphonia-adapter-libopus = { version = "0.2.9", default-features = false, optional = true }
+# Save without ffmpeg: FLAC in pure Rust, written as it is mixed.
+flacenc = { version = "0.5.1", default-features = false }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# zbus runs in async-io mode across the tree (ksni, our own calls and
+# AccessKit's AT-SPI adapter share one zbus build): accesskit_unix can only
+# be built for async-io next to eframe, and a tokio-mode zbus panics on its
+# thread (no tokio reactor there). Never add a dependency that turns on
+# zbus/tokio (ashpd does by default); tests/zbus_async_io.rs fails if one does.
+ksni = { version = "0.3", default-features = false, features = ["async-io", "blocking"] }
+zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
+tokio = { version = "1", default-features = false, features = ["macros", "rt", "sync", "time"] }
+futures-util = { version = "0.3", default-features = false }
+libc = "0.2"
+hushmic-shm = { path = "../hushmic-shm" }
+eframe = { version = "=0.33.3", default-features = false, features = ["accesskit", "glow", "wayland", "x11", "default_fonts"] }
+winit = { version = "0.30", default-features = false, features = ["wayland-dlopen", "wayland-csd-adwaita", "x11"] }
+smithay-clipboard = "0.7.3"
+wayland-client = "0.31"
+wayland-backend = { version = "0.3", features = ["client_system"] }
+wayland-protocols = { version = "0.32", default-features = false, features = ["client", "unstable"] }
+x11-dl = "2.21"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+cpal = "0.17"
+ringbuf = "0.4"
+tray-icon = { version = "=0.21.2", default-features = false }
+rfd = { version = "0.15.4", default-features = false }
+windows = { version = "0.62.2", features = [
+    "Data_Xml_Dom",
+    "UI_Notifications",
+    "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_Devices_Properties",
+    "Win32_Foundation",
+    "Win32_Media_Audio",
+    "Win32_Media_KernelStreaming",
+    "Win32_Media_Multimedia",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Memory",
+    "Win32_System_Performance",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_System_WinRT",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[features]
+opus = ["dep:symphonia-adapter-libopus"]
+# HushMic Speakers, the output that cleans what apps play: its page,
+# commands, settings and chain. Off by default: a build without it has
+# none of them, and leaves a `[speakers]` section in the config as it is.
+speakers = []
+# End-to-end test seams, never in a release build: HUSHMIC_FAKE_FILE_WORKER
+# makes the Files page's workers fake their cleaning.
+test-seams = []
+
+[dev-dependencies]
+# UI harness tests for the window's pages (Tier-A: queries + clicks only, no
+# snapshot/wgpu features); kittest queries the accesskit tree.
+egui_kittest = "0.33"
+# Direct .ftl parsing for the catalog sanity test (already in the tree via
+# fluent-bundle).
+fluent-syntax = "0.12"
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# The fake portal in tests/shortcuts_portal.rs serves from its own runtime.
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread"] }
+
+# .deb BUILD PROCEDURE (must match the AUR PKGBUILD's path-bake): the packaged
+# plugin .so bakes its compile-time default model/dylib paths from the build env,
+# so the release MUST be built with the INSTALL-layout paths set, THEN packaged
+# with --no-build (so cargo-deb reuses that release rather than rebuilding with
+# dev defaults):
+#
+#   HUSHMIC_BUILD_MODEL=/usr/share/hushmic/models/dpdfnet8_48khz_hr.onnx \
+#   HUSHMIC_BUILD_DYLIB=/usr/lib/hushmic/libonnxruntime.so \
+#   cargo build --release
+#   cargo deb -p hushmic --no-build
+#
+# Without the env, the .so would bake the build host's dev `assets/...` paths,
+# which are wrong for anyone loading the plugin standalone (e.g. EasyEffects) on
+# an installed system. Runtime env (HUSHMIC_MODEL_PATH/ORT_DYLIB_PATH) still wins.
+[package.metadata.deb]
+# Debian Policy 5.6.2: Maintainer must be name + RFC822 address (lintian
+# errors on a bare name and some tooling rejects the package outright).
+maintainer = "Fovty <38868829+Fovty@users.noreply.github.com>"
+copyright = "2026, hushmic, MIT OR Apache-2.0"
+license-file = ["../../LICENSE-MIT", "0"]
+# The synopsis is `description` above; this is the paragraph under it.
+extended-description = """HushMic removes keyboard clatter, fans and background chatter from your voice while you talk. It adds a microphone called HushMic that you pick in Zoom, Google Meet, Teams, Discord, OBS or your browser. It can also clean recordings you already have. The DPDFNet model runs on your processor, and your audio never leaves the computer."""
+section = "sound"
+priority = "optional"
+# libopus is linked in statically (packaging/build-release.sh). Every one of
+# these exists under this name on Ubuntu 22.04 and 24.04, Debian 12 and 13
+# and Mint 21 and 22 (pipewire-bin carries the pw-* tools HushMic runs). On
+# Ubuntu 22.04 and Mint 21, whose desktops run pipewire-media-session, apt
+# needs `wireplumber pipewire-media-session-` on the same command line
+# (docs/install.md); wireplumber stays a hard dependency, as the CI tests it.
+depends = "$auto, hicolor-icon-theme, pipewire, pipewire-bin, pipewire-pulse, wireplumber"
+# ffmpeg: Save writes the original's format and keeps a video's picture;
+# without it Save writes FLAC and a video keeps its sound only.
+# pipewire-audio (Debian 12 and 13, Ubuntu 24.04, Mint 22; none on 22.04,
+# where apt skips it): the distro's whole PipeWire audio stack, which takes
+# PulseAudio's place where PulseAudio still serves the desktop (apt lists
+# its removal and asks); without it apps talking to PulseAudio never see
+# HushMic's microphone. A recommendation, so --no-install-recommends keeps
+# PulseAudio.
+recommends = "ffmpeg, pipewire-audio"
+assets = [
+  ["../../target/release/hushmic", "usr/bin/", "755"],
+  ["../../target/release/libdpdfnet_ladspa.so", "usr/lib/ladspa/", "644"],
+  ["../../assets/lib/libonnxruntime.so", "usr/lib/hushmic/", "644"],
+  ["../../assets/models/dpdfnet8_48khz_hr.onnx", "usr/share/hushmic/models/", "644"],
+  ["../../assets/models/dpdfnet2_48khz_hr.onnx", "usr/share/hushmic/models/", "644"],
+  # Native engine weights (issue #18), beside the models they belong to.
+  ["../../assets/models/dpdfnet8_48khz_hr.weights.f32", "usr/share/hushmic/models/", "644"],
+  ["../../assets/models/dpdfnet2_48khz_hr.weights.f32", "usr/share/hushmic/models/", "644"],
+  ["../../packaging/hushmic.desktop", "usr/share/applications/", "644"],
+  ["../../packaging/hushmic-clean.desktop", "usr/share/applications/", "644"],
+  # User unit (not the `systemd-units` key: that generates SYSTEM-unit
+  # maintainer scripts). Enabled per user with `systemctl --user enable`.
+  ["../../packaging/systemd/hushmic.service", "usr/lib/systemd/user/", "644"],
+  # App icon at every hicolor size plus scalable/, listed per file like the
+  # tray ladder below.
+  ["../../packaging/tray/hicolor/16x16/apps/hushmic.png", "usr/share/icons/hicolor/16x16/apps/", "644"],
+  ["../../packaging/tray/hicolor/22x22/apps/hushmic.png", "usr/share/icons/hicolor/22x22/apps/", "644"],
+  ["../../packaging/tray/hicolor/24x24/apps/hushmic.png", "usr/share/icons/hicolor/24x24/apps/", "644"],
+  ["../../packaging/tray/hicolor/32x32/apps/hushmic.png", "usr/share/icons/hicolor/32x32/apps/", "644"],
+  ["../../packaging/tray/hicolor/48x48/apps/hushmic.png", "usr/share/icons/hicolor/48x48/apps/", "644"],
+  ["../../packaging/tray/hicolor/64x64/apps/hushmic.png", "usr/share/icons/hicolor/64x64/apps/", "644"],
+  ["../../packaging/tray/hicolor/128x128/apps/hushmic.png", "usr/share/icons/hicolor/128x128/apps/", "644"],
+  ["../../packaging/tray/hicolor/256x256/apps/hushmic.png", "usr/share/icons/hicolor/256x256/apps/", "644"],
+  ["../../packaging/tray/hicolor/512x512/apps/hushmic.png", "usr/share/icons/hicolor/512x512/apps/", "644"],
+  ["../../packaging/tray/hicolor/scalable/apps/hushmic.svg", "usr/share/icons/hicolor/scalable/apps/", "644"],
+  # Tray status-icon ladder (five SNI names x eight sizes): explicit per-file
+  # entries (no globs) so a missing size or state fails the packaging step
+  # instead of silently shipping an incomplete ladder.
+  ["../../packaging/tray/hicolor/16x16/status/hushmic-tray.png", "usr/share/icons/hicolor/16x16/status/", "644"],
+  ["../../packaging/tray/hicolor/16x16/status/hushmic-tray-off.png", "usr/share/icons/hicolor/16x16/status/", "644"],
+  ["../../packaging/tray/hicolor/16x16/status/hushmic-tray-bypass.png", "usr/share/icons/hicolor/16x16/status/", "644"],
+  ["../../packaging/tray/hicolor/16x16/status/hushmic-tray-mute.png", "usr/share/icons/hicolor/16x16/status/", "644"],
+  ["../../packaging/tray/hicolor/16x16/status/hushmic-tray-error.png", "usr/share/icons/hicolor/16x16/status/", "644"],
+  ["../../packaging/tray/hicolor/22x22/status/hushmic-tray.png", "usr/share/icons/hicolor/22x22/status/", "644"],
+  ["../../packaging/tray/hicolor/22x22/status/hushmic-tray-off.png", "usr/share/icons/hicolor/22x22/status/", "644"],
+  ["../../packaging/tray/hicolor/22x22/status/hushmic-tray-bypass.png", "usr/share/icons/hicolor/22x22/status/", "644"],
+  ["../../packaging/tray/hicolor/22x22/status/hushmic-tray-mute.png", "usr/share/icons/hicolor/22x22/status/", "644"],
+  ["../../packaging/tray/hicolor/22x22/status/hushmic-tray-error.png", "usr/share/icons/hicolor/22x22/status/", "644"],
+  ["../../packaging/tray/hicolor/24x24/status/hushmic-tray.png", "usr/share/icons/hicolor/24x24/status/", "644"],
+  ["../../packaging/tray/hicolor/24x24/status/hushmic-tray-off.png", "usr/share/icons/hicolor/24x24/status/", "644"],
+  ["../../packaging/tray/hicolor/24x24/status/hushmic-tray-bypass.png", "usr/share/icons/hicolor/24x24/status/", "644"],
+  ["../../packaging/tray/hicolor/24x24/status/hushmic-tray-mute.png", "usr/share/icons/hicolor/24x24/status/", "644"],
+  ["../../packaging/tray/hicolor/24x24/status/hushmic-tray-error.png", "usr/share/icons/hicolor/24x24/status/", "644"],
+  ["../../packaging/tray/hicolor/32x32/status/hushmic-tray.png", "usr/share/icons/hicolor/32x32/status/", "644"],
+  ["../../packaging/tray/hicolor/32x32/status/hushmic-tray-off.png", "usr/share/icons/hicolor/32x32/status/", "644"],
+  ["../../packaging/tray/hicolor/32x32/status/hushmic-tray-bypass.png", "usr/share/icons/hicolor/32x32/status/", "644"],
+  ["../../packaging/tray/hicolor/32x32/status/hushmic-tray-mute.png", "usr/share/icons/hicolor/32x32/status/", "644"],
+  ["../../packaging/tray/hicolor/32x32/status/hushmic-tray-error.png", "usr/share/icons/hicolor/32x32/status/", "644"],
+  ["../../packaging/tray/hicolor/48x48/status/hushmic-tray.png", "usr/share/icons/hicolor/48x48/status/", "644"],
+  ["../../packaging/tray/hicolor/48x48/status/hushmic-tray-off.png", "usr/share/icons/hicolor/48x48/status/", "644"],
+  ["../../packaging/tray/hicolor/48x48/status/hushmic-tray-bypass.png", "usr/share/icons/hicolor/48x48/status/", "644"],
+  ["../../packaging/tray/hicolor/48x48/status/hushmic-tray-mute.png", "usr/share/icons/hicolor/48x48/status/", "644"],
+  ["../../packaging/tray/hicolor/48x48/status/hushmic-tray-error.png", "usr/share/icons/hicolor/48x48/status/", "644"],
+  ["../../packaging/tray/hicolor/64x64/status/hushmic-tray.png", "usr/share/icons/hicolor/64x64/status/", "644"],
+  ["../../packaging/tray/hicolor/64x64/status/hushmic-tray-off.png", "usr/share/icons/hicolor/64x64/status/", "644"],
+  ["../../packaging/tray/hicolor/64x64/status/hushmic-tray-bypass.png", "usr/share/icons/hicolor/64x64/status/", "644"],
+  ["../../packaging/tray/hicolor/64x64/status/hushmic-tray-mute.png", "usr/share/icons/hicolor/64x64/status/", "644"],
+  ["../../packaging/tray/hicolor/64x64/status/hushmic-tray-error.png", "usr/share/icons/hicolor/64x64/status/", "644"],
+  ["../../packaging/tray/hicolor/128x128/status/hushmic-tray.png", "usr/share/icons/hicolor/128x128/status/", "644"],
+  ["../../packaging/tray/hicolor/128x128/status/hushmic-tray-off.png", "usr/share/icons/hicolor/128x128/status/", "644"],
+  ["../../packaging/tray/hicolor/128x128/status/hushmic-tray-bypass.png", "usr/share/icons/hicolor/128x128/status/", "644"],
+  ["../../packaging/tray/hicolor/128x128/status/hushmic-tray-mute.png", "usr/share/icons/hicolor/128x128/status/", "644"],
+  ["../../packaging/tray/hicolor/128x128/status/hushmic-tray-error.png", "usr/share/icons/hicolor/128x128/status/", "644"],
+  ["../../packaging/tray/hicolor/256x256/status/hushmic-tray.png", "usr/share/icons/hicolor/256x256/status/", "644"],
+  ["../../packaging/tray/hicolor/256x256/status/hushmic-tray-off.png", "usr/share/icons/hicolor/256x256/status/", "644"],
+  ["../../packaging/tray/hicolor/256x256/status/hushmic-tray-bypass.png", "usr/share/icons/hicolor/256x256/status/", "644"],
+  ["../../packaging/tray/hicolor/256x256/status/hushmic-tray-mute.png", "usr/share/icons/hicolor/256x256/status/", "644"],
+  ["../../packaging/tray/hicolor/256x256/status/hushmic-tray-error.png", "usr/share/icons/hicolor/256x256/status/", "644"],
+  # The monochrome set the desktop recolors (issue #17): the same five
+  # states under the same stems plus a -symbolic suffix, in GNOME's and
+  # Plasma's panel sizes (with their @2 twins) plus scalable/, listed per file for the
+  # same reason as the ladder above.
+  ["../../packaging/tray/hicolor/16x16/status/hushmic-mono-symbolic.svg", "usr/share/icons/hicolor/16x16/status/", "644"],
+  ["../../packaging/tray/hicolor/16x16/status/hushmic-mono-off-symbolic.svg", "usr/share/icons/hicolor/16x16/status/", "644"],
+  ["../../packaging/tray/hicolor/16x16/status/hushmic-mono-bypass-symbolic.svg", "usr/share/icons/hicolor/16x16/status/", "644"],
+  ["../../packaging/tray/hicolor/16x16/status/hushmic-mono-mute-symbolic.svg", "usr/share/icons/hicolor/16x16/status/", "644"],
+  ["../../packaging/tray/hicolor/16x16/status/hushmic-mono-error-symbolic.svg", "usr/share/icons/hicolor/16x16/status/", "644"],
+  ["../../packaging/tray/hicolor/16x16@2/status/hushmic-mono-symbolic.svg", "usr/share/icons/hicolor/16x16@2/status/", "644"],
+  ["../../packaging/tray/hicolor/16x16@2/status/hushmic-mono-off-symbolic.svg", "usr/share/icons/hicolor/16x16@2/status/", "644"],
+  ["../../packaging/tray/hicolor/16x16@2/status/hushmic-mono-bypass-symbolic.svg", "usr/share/icons/hicolor/16x16@2/status/", "644"],
+  ["../../packaging/tray/hicolor/16x16@2/status/hushmic-mono-mute-symbolic.svg", "usr/share/icons/hicolor/16x16@2/status/", "644"],
+  ["../../packaging/tray/hicolor/16x16@2/status/hushmic-mono-error-symbolic.svg", "usr/share/icons/hicolor/16x16@2/status/", "644"],
+  ["../../packaging/tray/hicolor/22x22/status/hushmic-mono-symbolic.svg", "usr/share/icons/hicolor/22x22/status/", "644"],
+  ["../../packaging/tray/hicolor/22x22/status/hushmic-mono-off-symbolic.svg", "usr/share/icons/hicolor/22x22/status/", "644"],
+  ["../../packaging/tray/hicolor/22x22/status/hushmic-mono-bypass-symbolic.svg", "usr/share/icons/hicolor/22x22/status/", "644"],
+  ["../../packaging/tray/hicolor/22x22/status/hushmic-mono-mute-symbolic.svg", "usr/share/icons/hicolor/22x22/status/", "644"],
+  ["../../packaging/tray/hicolor/22x22/status/hushmic-mono-error-symbolic.svg", "usr/share/icons/hicolor/22x22/status/", "644"],
+  ["../../packaging/tray/hicolor/22x22@2/status/hushmic-mono-symbolic.svg", "usr/share/icons/hicolor/22x22@2/status/", "644"],
+  ["../../packaging/tray/hicolor/22x22@2/status/hushmic-mono-off-symbolic.svg", "usr/share/icons/hicolor/22x22@2/status/", "644"],
+  ["../../packaging/tray/hicolor/22x22@2/status/hushmic-mono-bypass-symbolic.svg", "usr/share/icons/hicolor/22x22@2/status/", "644"],
+  ["../../packaging/tray/hicolor/22x22@2/status/hushmic-mono-mute-symbolic.svg", "usr/share/icons/hicolor/22x22@2/status/", "644"],
+  ["../../packaging/tray/hicolor/22x22@2/status/hushmic-mono-error-symbolic.svg", "usr/share/icons/hicolor/22x22@2/status/", "644"],
+  ["../../packaging/tray/hicolor/24x24/status/hushmic-mono-symbolic.svg", "usr/share/icons/hicolor/24x24/status/", "644"],
+  ["../../packaging/tray/hicolor/24x24/status/hushmic-mono-off-symbolic.svg", "usr/share/icons/hicolor/24x24/status/", "644"],
+  ["../../packaging/tray/hicolor/24x24/status/hushmic-mono-bypass-symbolic.svg", "usr/share/icons/hicolor/24x24/status/", "644"],
+  ["../../packaging/tray/hicolor/24x24/status/hushmic-mono-mute-symbolic.svg", "usr/share/icons/hicolor/24x24/status/", "644"],
+  ["../../packaging/tray/hicolor/24x24/status/hushmic-mono-error-symbolic.svg", "usr/share/icons/hicolor/24x24/status/", "644"],
+  ["../../packaging/tray/hicolor/24x24@2/status/hushmic-mono-symbolic.svg", "usr/share/icons/hicolor/24x24@2/status/", "644"],
+  ["../../packaging/tray/hicolor/24x24@2/status/hushmic-mono-off-symbolic.svg", "usr/share/icons/hicolor/24x24@2/status/", "644"],
+  ["../../packaging/tray/hicolor/24x24@2/status/hushmic-mono-bypass-symbolic.svg", "usr/share/icons/hicolor/24x24@2/status/", "644"],
+  ["../../packaging/tray/hicolor/24x24@2/status/hushmic-mono-mute-symbolic.svg", "usr/share/icons/hicolor/24x24@2/status/", "644"],
+  ["../../packaging/tray/hicolor/24x24@2/status/hushmic-mono-error-symbolic.svg", "usr/share/icons/hicolor/24x24@2/status/", "644"],
+  ["../../packaging/tray/hicolor/scalable/status/hushmic-mono-symbolic.svg", "usr/share/icons/hicolor/scalable/status/", "644"],
+  ["../../packaging/tray/hicolor/scalable/status/hushmic-mono-off-symbolic.svg", "usr/share/icons/hicolor/scalable/status/", "644"],
+  ["../../packaging/tray/hicolor/scalable/status/hushmic-mono-bypass-symbolic.svg", "usr/share/icons/hicolor/scalable/status/", "644"],
+  ["../../packaging/tray/hicolor/scalable/status/hushmic-mono-mute-symbolic.svg", "usr/share/icons/hicolor/scalable/status/", "644"],
+  ["../../packaging/tray/hicolor/scalable/status/hushmic-mono-error-symbolic.svg", "usr/share/icons/hicolor/scalable/status/", "644"],
+  ["../../LICENSE-MIT", "usr/share/doc/hushmic/", "644"],
+  ["../../LICENSE-APACHE", "usr/share/doc/hushmic/", "644"],
+]

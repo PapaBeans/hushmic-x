@@ -1,0 +1,10 @@
+Optional audio driver: VB-CABLE (base cable), from VB-Audio
+https://www.vb-cable.com/
+
+VB-CABLE is donationware. All participations are welcome. If you find it
+useful, you may support VB-Audio or purchase a license:
+https://vb-audio.com/Services/licensing.htm
+
+VB-CABLE is made by Vincent Burel. The VB-CABLE package is included unchanged.
+Its vendor setup program is launched only after you select the optional
+installation checkbox and approve Windows elevation.
