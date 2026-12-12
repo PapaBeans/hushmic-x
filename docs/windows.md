@@ -11,9 +11,9 @@ Download `HushMic-Windows-Setup.exe` from [GitHub Releases](https://github.com/P
 - **Visual C++ runtime.** HushMic needs the Microsoft Visual C++ 2015-2022 Redistributable **x64** to load ONNX Runtime. Setup detects it and shows a notice when it is missing, but does not install or update that system-wide component. If you see the notice, install the official [x64 redistributable](https://aka.ms/vs/17/release/vc_redist.x64.exe) before launching HushMic. The installer also keeps a detailed log and appends its prerequisite checks to `%TEMP%\HushMic-setup.log` (including silent runs).
 - **VB-CABLE is optional.** A default-off checkbox in setup lets you install the base VB-CABLE driver using VB-Audio's own setup program and Windows elevation. HushMic verifies the pinned Pack 46 archive and its signatures before staging it, but never runs the vendor installer silently. VB-CABLE is donationware; the notice in `VBCABLE-NOTICE.txt` is preserved. If you skip or cancel it, rerun the HushMic installer later and tick the checkbox. Uninstalling HushMic removes its own files and shortcuts but leaves the shared VB-CABLE driver installed for other apps.
 - **First-launch warning.** These builds are not Authenticode-signed (there is no signing step in the Windows build), so Windows SmartScreen or Microsoft Defender may warn the first time you run the installer or `hushmic.exe`. Only run binaries you obtained from the official Releases page; check the publisher and the file hash before choosing to run them anyway.
-- **Setup guide.** Open **HushMic** from the Start menu. The setup guide walks you through choosing your Windows microphone and checking VB-CABLE, then **Start HushMic**. You can reopen it from **Setup guide** on Live, from **HushMic Setup Guide** in the Start menu, or with `hushmic.exe --setup`.
+- **Setup guide.** Open **HushMic** from the Start menu. The setup guide walks you through choosing your Windows microphone and checking VB-CABLE, then **Start HushMic**. You can reopen it from **Setup guide** on Live, from **HushMic Setup Guide** in the Start menu, or with `hushmic.exe --setup`. Its last step says to pick "HushMic" in your apps; on Windows the device to pick is **CABLE Output**.
 
-Closing the window hides HushMic from the taskbar while its tray icon is active; choose **Show HushMic** in the tray menu to reopen it, or **Quit HushMic** to exit and stop capture.
+To park HushMic in the background, use **Minimize HushMic** in the tray menu; **Show HushMic** (or a left click on the icon) brings the window back. Closing the window with X or Ctrl+W currently quits the app and stops the route even when the tray icon is active — the installer notes describe a hide-on-close behaviour that this build does not implement. **Turn off HushMic** under **More** stops the audio route while keeping the tray app running.
 
 ## Live: choose a microphone, route to your apps
 
@@ -29,7 +29,7 @@ Use **Mute** to silence the route and **Stop** to close it. Under **Settings →
 
 **Speakers** filters audio coming from apps before it reaches your headphones. Open the Speakers page, choose the physical speaker or headset you listen on, select a virtual playback cable, and turn on speaker cleaning. In the app whose sound you want filtered, select that VB-CABLE render endpoint as the output (the stock Windows name is **CABLE Input**).
 
-Live and Speakers each reserve exclusive use of a verified cable adapter. To run both at the same time, install a **second** VB-Audio cable pair and assign it to Speakers; otherwise the second route refuses to start with `This virtual cable is already in use by HushMic. Select a separate cable or stop the other route.`
+Live and Speakers each reserve exclusive use of a verified cable adapter. The installer notes suggest running both with a second VB-Audio cable pair, but the Windows build does not yet expose a way to choose a second pair on the Speakers page: both routes use the verified pair HushMic finds automatically. Starting the second route therefore fails with `This virtual cable is already in use by HushMic. Select a separate cable or stop the other route.` Stop one route before starting the other.
 
 The Speakers page warns of roughly 90 ms of extra delay, so it is meant for music, calls and recordings rather than latency-critical monitoring.
 
@@ -39,10 +39,10 @@ The same shared code drives the window, so the explanations in [usage.md](usage.
 
 - **Modes** — noise suppression off, the four strengths, **Mute**, **Turn off HushMic** and **Quit HushMic** work as described in [usage.md#modes](usage.md#modes). Mute silences HushMic's virtual microphone only; an app capturing your physical mic directly still hears you.
 - **Stay on my voice** (`voice_hold`) is the same setting under Settings › Noise suppression. It applies to the live microphone only, not to Files.
-- **Mic Check** and the Live **Replay the last 10 seconds** view use the same code as on Linux.
-- **Files** works as described in [usage.md#files](usage.md#files). The installer supports WAV output directly; FFmpeg and FFprobe on `PATH` add other formats, multitrack Clean/Mix/Keep/Omit and original-format export. Restart HushMic after changing `PATH`.
-- **Settings** covers startup, appearance, model, strength and microphone settings. Autostart is stored in the registry (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run\HushMic`) and starts `hushmic.exe --tray`. The Shortcuts page is shown, but global hotkeys are not wired into the Windows runtime yet, so **Set up shortcuts** / `hushmic shortcuts setup` does nothing on this build.
-- **The tray icon and menu** cover the same states and actions as on Linux, with Windows labels: **Show HushMic**, **Minimize HushMic**, **Setup guide**, a **Microphone mode** submenu (**Suppress noise**, **Pass through**, **Mute**, **Off**), **Microphone**, **Denoising model** (Quality / Light), **Strength** (Gentle / Medium / Strong / Maximum) and **Quit HushMic**. `tray = false` hides the icon; see [headless.md](headless.md) for the general explanation of the flags.
+- **Mic Check** and the Live **Replay the last 10 seconds** view use the same code as on Linux. Replay taps HushMic's live DSP buffer, so the Live route must be running, and plays back through the Windows default output device rather than VB-CABLE; the first-run level check uses its own short WASAPI capture. The `hushmic miccheck` terminal command is not available on Windows (see below).
+- **Files** works as described in [usage.md#files](usage.md#files). WAV output works without extra tools; without FFmpeg other formats are written as FLAC and a video as its audio alone. FFmpeg and FFprobe on `PATH` add original-format export (including the video picture), multitrack Clean/Mix/Keep/Omit and playback of more formats. Restart HushMic after changing `PATH`.
+- **Settings** covers startup, appearance, model, strength and microphone settings. Autostart is stored in the registry (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run\HushMic`) and starts `hushmic.exe --tray`. **Use HushMic as the default microphone** is not offered on Windows. **Model engine** (Automatic / ONNX Runtime) changes the Files engine only; Live always uses ONNX Runtime here. The Shortcuts page shows a "this desktop doesn't let apps register shortcuts" panel: the Win32 hotkey code exists but is not started by this build, so there are no global hotkeys and the suggested `hushmic toggle …` commands do not work.
+- **The tray icon and menu** cover the same states and actions as on Linux, with Windows labels: **Show HushMic**, **Minimize HushMic**, **Setup guide**, a **Microphone mode** submenu (**Suppress noise**, **Pass through**, **Mute**, **Off**), **Microphone**, **Denoising model** (Quality / Light), **Strength** (Gentle / Medium / Strong / Maximum) and **Quit HushMic**. `tray = false` hides the icon; the **Tray icon** (Auto / Color / Monochrome) choice is displayed but has no effect on Windows, which always uses the bundled colored icons. See [headless.md](headless.md) for the general explanation of the flags.
 
 The Linux-specific parts of the docs do **not** apply here: PipeWire and WirePlumber, the LADSPA plugin in EasyEffects, PulseAudio, desktop portals, systemd units, and the automatic light-model/passthrough fallback under CPU pressure. On Windows, choose **Light** in Settings yourself if the Quality model costs too much CPU.
 
@@ -119,7 +119,7 @@ Windows has no device-removal notifications in HushMic: the runtime re-enumerate
 
 ### Live and Speakers cannot both run
 
-A verified cable adapter can be reserved by only one route at a time. Install a second VB-Audio cable pair and select it on the Speakers page.
+A verified cable adapter can be reserved by only one route at a time, and the Windows build does not currently let you choose a different pair for Speakers. Stop Live before turning on speaker cleaning, or vice versa.
 
 ### Latency and CPU
 
@@ -135,7 +135,9 @@ Run `hushmic.exe --doctor` (redirect to a file if you cannot see console output)
 
 **Do I need VB-CABLE?** Only for Live or Speakers routing. Files works without it, and `--doctor` will report "VB-CABLE: not installed" as a problem; that is expected if you do not use those routes.
 
-**Can I use Speakers and Live together?** Yes, with two separate VB-Audio cable pairs.
+**Can I use Speakers and Live together?** Not in this build: both routes want the same verified cable pair and there is no setting to give Speakers a second one. Stop one before starting the other.
+
+**How do I leave HushMic running with the window closed?** Use **Minimize HushMic** in the tray menu. Closing the window with X or Ctrl+W currently quits the app.
 
 **Why does `hushmic.exe status` say HushMic is not running?** Windows has no CLI control channel. Use the window or tray; only the local commands listed above run from a terminal.
 
