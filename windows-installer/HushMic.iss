@@ -134,10 +134,10 @@ end;
 function LifecycleRefusal(const IsUninstall: Boolean; const Status: Integer): String;
 begin
   if Status = 1 then
-    Result := 'HushMic is running. Stop the audio route, close the HushMic window and any HushMic console, then retry.'
+    Result := 'HushMic is running. Stop the audio route, choose Quit HushMic from the system tray icon menu, close any HushMic console, then retry.'
   else
-    Result := 'HushMic could not verify that the audio route is stopped. Close the HushMic window ' +
-      'and any HushMic console, then retry.';
+    Result := 'HushMic could not verify that the audio route is stopped. Choose Quit HushMic from the system tray icon menu, ' +
+      'close any HushMic console, then retry.';
   if IsUninstall then
     Result := Result + ' No files were removed.'
   else

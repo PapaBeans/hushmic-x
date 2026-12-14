@@ -57,10 +57,10 @@ and 3 means a restart or device enablement is pending. Check Windows audio
 defaults after the vendor install or restart. HushMic uninstall removes its
 files and shortcuts. The cable stays available to other apps.
 
-Build from PowerShell with Rust's x64 MSVC target and the Windows SDK resource
-compiler (`rc.exe`) on PATH (the repository's
-`.windows-port-local/Enter-Toolchain.ps1` is used automatically when present)
-and Inno Setup 7.1.1. `Build.ps1` builds the x64 desktop and CLI executables,
+Build from PowerShell with Rust's x64 MSVC target (the repository's
+`.windows-port-local/Enter-Toolchain.ps1` is used automatically when present;
+`crates/hushmic/build.rs` generates the embedded `.res` directly without
+requiring `rc.exe`) and Inno Setup 7.1.1. `Build.ps1` builds the x64 desktop and CLI executables,
 stages and verifies Pack 46, and compiles `HushMic-Windows-Setup.exe`.
 
 ```powershell
@@ -94,9 +94,13 @@ routing requires a separate VB-Audio cable pair for Speakers.
 multitrack Clean, Mix, Keep, or Omit, original-format export, and playback
 of formats beyond WAV. The installer supports direct WAV output.
 Use **Settings** to change appearance, startup, model, strength, and keyboard
-shortcuts. If the tray icon is active, closing the window hides HushMic from
-the taskbar. Select **Show HushMic** in the tray menu to reopen the window.
-Choose **Quit HushMic** to exit the app and stop capture.
+shortcuts. At sign-in, HushMic starts in the system tray. Choose **Show
+HushMic** in the tray menu and minimize the window to keep its taskbar button.
+Closing the window returns HushMic to the tray while filtering continues.
+Choose **Quit HushMic** in that menu to exit the app and stop capture. Replay
+keeps up to ten seconds of microphone audio in memory while **Live** or the
+setup microphone test is open, and releases it when leaving the screen or
+minimizing the window.
 
 Run `hushmic.exe --doctor` and `hushmic.exe cable-status` to inspect endpoints
 and VB-CABLE status, or verify driver installation, receiving-app routing, and

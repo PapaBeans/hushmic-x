@@ -25,6 +25,10 @@ if (-not $Iscc -or -not (Test-Path -LiteralPath $Iscc -PathType Leaf)) {
 }
 $compiler = (Resolve-Path -LiteralPath $Iscc).Path
 
+$targetDir = Join-Path $repoRoot 'target'
+$cargoHome = $null
+$rustupHome = $null
+
 if (-not $SkipRustBuild) {
     $localToolchain = Join-Path $repoRoot '.windows-port-local\Enter-Toolchain.ps1'
     if (Test-Path -LiteralPath $localToolchain -PathType Leaf) {
@@ -35,8 +39,10 @@ if (-not $SkipRustBuild) {
     $savedFlags = $env:CARGO_ENCODED_RUSTFLAGS
     $flags = if ($savedFlags) {
         $savedFlags -split [char]31
-    } elseif ($env:RUSTFLAGS) {
-        $env:RUSTFLAGS.Trim() -split '\s+'
+    } elseif (-not [string]::IsNullOrWhiteSpace($env:RUSTFLAGS)) {
+        $env:RUSTFLAGS.Trim() -split '\s+' | Where-Object { $_ }
+    } elseif (-not [string]::IsNullOrWhiteSpace($env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS)) {
+        $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS.Trim() -split '\s+' | Where-Object { $_ }
     } else {
         '-C', 'target-feature=+crt-static'
     }
@@ -49,7 +55,7 @@ if (-not $SkipRustBuild) {
             "--remap-path-prefix=$cargoHome=/cargo"
             "--remap-path-prefix=$rustupHome=/rustup"
         )) -join [char]31
-        & cargo build --locked --release --target x86_64-pc-windows-msvc -p hushmic --features speakers
+        & cargo build --locked --release --target x86_64-pc-windows-msvc --target-dir $targetDir -p hushmic --features speakers
         if ($LASTEXITCODE -ne 0) { throw "Cargo build failed with exit code $LASTEXITCODE" }
     } finally {
         $env:CARGO_ENCODED_RUSTFLAGS = $savedFlags
@@ -57,7 +63,7 @@ if (-not $SkipRustBuild) {
     }
 }
 
-$guiExe = Join-Path $repoRoot 'target\x86_64-pc-windows-msvc\release\hushmic.exe'
+$guiExe = Join-Path $targetDir 'x86_64-pc-windows-msvc\release\hushmic.exe'
 if (-not (Test-Path -LiteralPath $guiExe -PathType Leaf)) {
     throw "Release executable not found: $guiExe"
 }
@@ -65,8 +71,11 @@ if (-not (Test-Path -LiteralPath $guiExe -PathType Leaf)) {
 # Also check externally built executables supplied through -SkipRustBuild.
 # Stripping NUL bytes makes ASCII paths in UTF-16 resources visible too.
 $image = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($guiExe)).Replace("`0", '')
+$forbiddenRoots = @($repoRoot, $env:USERPROFILE, $env:CARGO_HOME, $env:RUSTUP_HOME, $cargoHome, $rustupHome) |
+    Where-Object { -not [string]::IsNullOrWhiteSpace($_) } |
+    Sort-Object -Unique
 if ($image -match '(?i)[a-z]:[\\/]Users[\\/]' -or
-    $image.IndexOf($repoRoot, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+    ($forbiddenRoots | Where-Object { $image.IndexOf($_, [StringComparison]::OrdinalIgnoreCase) -ge 0 })) {
     throw 'Release executable contains local build paths. Rebuild with path remapping before packaging.'
 }
 $image = $null
