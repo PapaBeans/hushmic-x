@@ -4,21 +4,21 @@ Independent cross-platform fork of [Fovty/HushMic](https://github.com/Fovty/Hush
 
 Download prebuilt installers from [GitHub Releases](https://github.com/PapaBeans/hushmic-x/releases).
 
-## Platform Status (`v1.0.0-beta.1`)
+## Platform Status (`v1.0.0-beta.2`)
 
-- **Windows (`x86_64`)**: Working and verified end-to-end (low-latency WASAPI `IAudioClient3` + MMCSS route, tray/GUI, Output Gain `0..=24 dB`, Mic Check, Speakers, Files, and Inno Setup `.exe` installer).
-- **Linux (`x86_64` / `.deb`)**: Workspace builds, unit tests (`1,198` passed, `2` ignored), and `.deb` packaging have been verified in **WSL / Ubuntu 22.04 Docker only** — **not yet tested on official native Linux desktop PipeWire audio**. Native Linux testing feedback and bug reports are welcome.
+- **Windows (`x86_64`)**: Current pre-release (`v1.0.0-beta.2`, `785` automated tests passing). Runs a low-latency WASAPI (`IAudioClient3` + MMCSS) route with tray-resident background filtering (closing the window keeps filtering running; **Quit HushMic** exits), Output Gain (`0..=24 dB`), Mic Check with bounded 10-second Replay retention, Speakers, Files, embedded multi-size taskbar icons (`16–256 px`), `hushmic status --json`, and a path-remapped Inno Setup `.exe` installer.
+- **Linux (`x86_64` / `.deb`)**: Workspace builds, unit tests (`1,198` passed, `2` ignored), and `.deb` packaging were verified in **WSL / Ubuntu 22.04 Docker only** (not yet tested on native Linux desktop PipeWire audio). The `v1.0.0-beta.2` GitHub release ships the Windows installer only; native Linux testing feedback and bug reports are welcome.
 
 ## Features
 
 - **Real-time microphone cleaning (Live)**: Attenuates keyboard clatter, fan hum, and background speech with ONNX Runtime (`dpdfnet8_48khz_hr` Quality / `dpdfnet2_48khz_hr` Light) and optional Ceva native AVX2/AVX-VNNI C runtime on Linux.
 - **Per-microphone Output Gain (`0..=24 dB`)**: Ramped post-denoiser boost saved per device with live peak clipping feedback.
 - **Speakers output cleaning**: Filters incoming playback audio routed through a dedicated virtual sink/cable.
-- **Mic Check**: Built-in level probe and instant 10-second A/B replay comparing raw and cleaned audio.
+- **Mic Check**: Built-in level probe and 10-second A/B Replay comparing raw and cleaned audio. Leaving Live/setup or minimizing drops the buffered Replay audio while filtering keeps running.
 - **Files**: Batch offline audio/video denoising in pure Rust (WAV, FLAC, MP3, AAC, Vorbis, ALAC, Opus with `--features opus`) plus FFmpeg multitrack `Clean` / `Mix` / `Keep` / `Omit` processing.
 - **OS Backends**:
   - **Linux**: PipeWire / WirePlumber + `dpdfnet-ladspa` plugin + `hushmic-shm` shared memory + `ksni`/`zbus` desktop integration.
-  - **Windows**: Low-latency WASAPI (`IAudioClient3` + MMCSS + `lead=720`) + `tray-icon` + Win32 Registry/Job Objects + WinRT notifications + opt-in VB-CABLE setup.
+  - **Windows**: Low-latency WASAPI (`IAudioClient3` + MMCSS + `lead=720`), push-based `tray-icon` message loop without a hidden render window, Win32 Registry/Job Objects, WinRT notifications, and opt-in VB-CABLE setup.
 
 ## Workspace Layout
 
@@ -38,12 +38,13 @@ Download prebuilt installers from [GitHub Releases](https://github.com/PapaBeans
    ```powershell
    .\scripts\setup-assets-windows.ps1
    ```
-2. Build, test, and package the Inno Setup installer (`windows-installer/dist/HushMic-Windows-Setup.exe`):
+2. Build, test, and package the path-remapped Inno Setup installer (`windows-installer/dist/HushMic-Windows-Setup.exe`):
    ```powershell
-   cargo test --release --workspace --lib --features hushmic/speakers
+   cargo test --locked --release --target x86_64-pc-windows-msvc --workspace --lib --features hushmic/speakers
+   cargo test --locked --release --target x86_64-pc-windows-msvc -p hushmic --features speakers --test help_cli --test windows_icon
    .\windows-installer\Build.ps1
    ```
-   See [windows-installer/README.md](windows-installer/README.md) for VB-CABLE Pack 46 staging details and offline builds.
+   `Build.ps1` remaps local source and toolchain paths and rejects embedded Windows user profile paths before compiling the installer. See [windows-installer/README.md](windows-installer/README.md) for VB-CABLE Pack 46 staging details and offline builds.
 
 ### Linux (`x86_64-unknown-linux-gnu`)
 

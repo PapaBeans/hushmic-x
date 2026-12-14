@@ -42,9 +42,9 @@ base cable.
 
 HushMic application installation is per-user. A default-off checkbox is
 explicit opt-in to install the cable using the visible vendor UI and UAC.
-Before replacing files or uninstalling, setup checks for the HushMic window
-and audio CLI processes. Stop the route, close the window or console, and
-retry. An uncertain process check also refuses
+Before replacing files or uninstalling, setup checks for running HushMic
+processes. Choose **Quit HushMic** from the tray menu (or close any audio CLI
+console) and retry. An uncertain process check also refuses
 to continue; silent runs record the refusal and the retry instructions in
 `%TEMP%\HushMic-setup.log`. The process check only queries the process list and
 is read-only.
