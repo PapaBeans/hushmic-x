@@ -732,7 +732,7 @@ enum WinSrc {
         since: Instant,
     },
     Tap {
-        tap: crate::platform::audio::telemetry::SampleTap,
+        tap: crate::platform::audio::telemetry::Subscription,
         next_sample: u64,
         generation: Option<u64>,
     },
@@ -831,6 +831,7 @@ impl WindowsBackend {
                 Action::StopSource => {
                     self.src = WinSrc::Off;
                     self.clear_buffer();
+                    self.drop_take();
                 }
                 Action::Replay { side } => self.replay(side),
                 Action::Switch(side) => {
@@ -844,14 +845,16 @@ impl WindowsBackend {
                     }
                 }
                 Action::StopPlayback => self.player = None,
-                Action::DropTake => {
-                    self.frozen = None;
-                    self.frozen_lanes = None;
-                    self.shared.picture.unfreeze();
-                }
+                Action::DropTake => self.drop_take(),
                 Action::Restrength => self.restrength(),
             }
         }
+    }
+
+    fn drop_take(&mut self) {
+        self.frozen = None;
+        self.frozen_lanes = None;
+        self.shared.picture.unfreeze();
     }
 
     fn clear_buffer(&mut self) {
@@ -959,6 +962,21 @@ impl WindowsBackend {
     fn poll_source(&mut self, now: Instant) {
         use crate::platform::audio::telemetry::live_tap;
 
+        // A restart can replace the route between two polls without ever
+        // exposing None. A sample cursor is valid only for its own route.
+        let current = live_tap();
+        if let WinSrc::Tap { tap, .. } = &self.src {
+            if !current
+                .as_ref()
+                .is_some_and(|source| tap.belongs_to(source))
+            {
+                self.src = WinSrc::Waiting { since: now };
+                self.player = None;
+                self.state.on_event(Event::NothingToReplay);
+                self.drop_take();
+                self.clear_buffer();
+            }
+        }
         self.done.clear();
         let info = self.state.info().clone();
         self.rolling.set_engine(info.engine);
@@ -968,9 +986,9 @@ impl WindowsBackend {
         match &mut self.src {
             WinSrc::Off => {}
             WinSrc::Waiting { since } => {
-                if let Some(tap) = live_tap() {
+                if let Some(source) = current {
                     self.src = WinSrc::Tap {
-                        tap,
+                        tap: source.subscribe(),
                         next_sample: 0,
                         generation: None,
                     };
@@ -986,31 +1004,19 @@ impl WindowsBackend {
                 next_sample,
                 generation,
             } => {
-                if live_tap().is_none() {
+                let snap = tap.samples.snapshot_since(*next_sample);
+                if generation.is_some_and(|prev| snap.generation != prev) {
                     self.rolling.clear();
+                    self.level.reset();
                     self.columns_moved = true;
-                    self.src = WinSrc::Waiting { since: now };
-                    event = Some(Event::Connecting);
-                } else {
-                    let snap = tap.snapshot_since(*next_sample);
-                    if let Some(prev) = *generation {
-                        if snap.generation != prev {
-                            self.rolling.clear();
-                            self.columns_moved = true;
-                        }
-                    }
-                    *generation = Some(snap.generation);
-                    *next_sample = snap.next_sample;
-                    if !snap.raw.is_empty() {
-                        self.rolling.push(
-                            snap.start_sample,
-                            &snap.raw,
-                            &snap.clean,
-                            &mut self.done,
-                        );
-                    }
-                    event = Some(Event::Ready(Source::Tap));
                 }
+                *generation = Some(snap.generation);
+                *next_sample = snap.next_sample;
+                if !snap.raw.is_empty() {
+                    self.rolling
+                        .push(snap.start_sample, &snap.raw, &snap.clean, &mut self.done);
+                }
+                event = Some(Event::Ready(Source::Tap));
             }
         }
 
@@ -1086,17 +1092,21 @@ impl WindowsBackend {
 #[cfg(all(test, windows))]
 mod windows_tests {
     use super::*;
-    use crate::platform::audio::telemetry::{set_live_tap, SampleTap};
+    use crate::platform::audio::telemetry::{set_live_tap, LiveTap};
+    use hushmic_denoiser::HOP;
+
+    fn wait_for(condition: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !condition() {
+            assert!(Instant::now() < deadline, "Mic Check transition timed out");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
 
     #[test]
-    fn windows_miccheck_ingests_live_sample_tap() {
-        let (mut writer, tap) = SampleTap::new(48_000 * 2);
-        writer.reset(1);
-        for i in 0..4_800 {
-            let s = if i % 2 == 0 { 0.25 } else { -0.25 };
-            writer.push_pair(s, s * 0.5);
-        }
-        set_live_tap(Some(tap));
+    fn windows_miccheck_follows_replacements_and_releases_hidden_history() {
+        let tap = LiveTap::default();
+        set_live_tap(Some(tap.clone()));
 
         let woke = Arc::new(AtomicU64::new(0));
         let w = Arc::clone(&woke);
@@ -1121,19 +1131,35 @@ mod windows_tests {
         );
         let _pic = mc.picture();
 
-        let deadline = Instant::now() + Duration::from_secs(2);
-        let mut ready = false;
-        while Instant::now() < deadline {
-            let v = mc.view();
-            if v.timeline.columns.len() >= 2 {
-                ready = true;
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(20));
+        wait_for(|| tap.recording());
+        for _ in 0..16 {
+            tap.push_hop(&[0.25; HOP], &[0.125; HOP]);
         }
+        wait_for(|| mc.view().timeline.columns.len() == 2);
+        // No intervening None, even when the generation number is unchanged.
+        let next = LiveTap::default();
+        set_live_tap(Some(next.clone()));
+        wait_for(|| next.recording() && !tap.recording() && mc.view().timeline.columns.is_empty());
+        for _ in 0..106 {
+            next.push_hop(&[0.4; HOP], &[0.2; HOP]);
+        }
+        wait_for(|| mc.view().timeline.columns.len() == 20);
+        // The transfer ring is short, but an open page still gets a full take.
+        for seconds in 2..=10 {
+            for _ in 0..100 {
+                next.push_hop(&[0.4; HOP], &[0.2; HOP]);
+            }
+            wait_for(|| mc.view().timeline.columns.len() == seconds * 20);
+        }
+        mc.send(Command::Visible(false));
+        wait_for(|| !next.recording() && mc.view().timeline.columns.is_empty());
+        next.push_hop(&[0.9; HOP], &[0.8; HOP]);
+        mc.send(Command::Visible(true));
+        wait_for(|| next.recording());
+        assert!(mc.view().timeline.columns.is_empty());
         set_live_tap(None);
         drop(mc);
-        assert!(ready, "MicCheck did not ingest live SampleTap frames");
+        wait_for(|| !next.recording());
         assert!(woke.load(Ordering::Relaxed) > 0);
     }
 }

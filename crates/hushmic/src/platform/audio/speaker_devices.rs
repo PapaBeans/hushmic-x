@@ -14,6 +14,7 @@ use windows::Win32::Devices::Properties::{DEVPKEY_Device_HardwareIds, DEVPROP_TY
 use crate::appstate::OutputDevice;
 
 use super::cable::{cable_for_endpoint, validate_pair, EndpointRecord, Flow};
+use super::wasapi_id::device_id;
 
 /// Opaque WASAPI endpoint identifier (prefixed `wasapi:{...}` matching `cpal::DeviceId::to_string()`).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -54,7 +55,7 @@ impl SpeakerDevices {
             .map_err(|e| format!("enumerating WASAPI render endpoints: {e}"))?;
         let default_output_id = host
             .default_output_device()
-            .and_then(|d| d.id().ok())
+            .and_then(|d| device_id(&d).ok())
             .map(|id| id.to_string());
 
         let mut physical_renders = Vec::new();
@@ -62,8 +63,7 @@ impl SpeakerDevices {
         let mut default_physical_render_id = None;
 
         for device in output_devices {
-            let dev_id = device
-                .id()
+            let dev_id = device_id(&device)
                 .map_err(|e| format!("reading WASAPI render endpoint ID: {e}"))?;
             let id_str = dev_id.to_string();
             let native_id = dev_id.1.clone();
@@ -101,7 +101,7 @@ impl SpeakerDevices {
             .map_err(|e| format!("enumerating WASAPI capture endpoints: {e}"))?;
         let mut cable_captures = Vec::new();
         for device in input_devices {
-            let Ok(dev_id) = device.id() else { continue };
+            let Ok(dev_id) = device_id(&device) else { continue };
             let id_str = dev_id.to_string();
             let native_id = dev_id.1.clone();
             if let Ok(Some(cable)) = cable_for_endpoint(&native_id) {

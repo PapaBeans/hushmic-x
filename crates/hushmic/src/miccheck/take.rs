@@ -128,6 +128,11 @@ impl Rolling {
 
     /// Forget everything; the next push starts a new buffer.
     pub fn clear(&mut self) {
+        #[cfg(windows)]
+        if self.started {
+            self.raw.fill(0.0);
+            self.clean.fill(0.0);
+        }
         if let Some(s) = self.spectrum.as_mut() {
             s.clear();
         }

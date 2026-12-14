@@ -14,7 +14,7 @@ use hushmic_core::{
     output_gain::OutputGain,
     types::{EngineMode, MeterColumn},
 };
-use hushmic_denoiser::{Denoiser, Mode, HOP, LATENCY_SAMPLES};
+use hushmic_denoiser::{Denoiser, Mode, HOP};
 use ringbuf::{
     traits::{Consumer, Observer, Producer},
     HeapCons, HeapProd,
@@ -23,7 +23,7 @@ use ringbuf::{
 use super::{
     latency_trace::{TraceKind, TraceSender},
     mmcss::MmcssGuard,
-    telemetry::SampleTapWriter,
+    telemetry::LiveTap,
     AudioFrame,
 };
 
@@ -164,7 +164,7 @@ pub fn run_with_options(
     failed: Arc<AtomicBool>,
     controls: Arc<DspControls>,
     output_gain: Option<Arc<OutputGain>>,
-    telemetry: Option<SampleTapWriter>,
+    telemetry: Option<LiveTap>,
     trace: Option<TraceSender>,
     wake_sink: Option<thread::Thread>,
 ) -> Result<(), String> {
@@ -322,7 +322,7 @@ fn run_engine_configured<E: HopProcessor>(
     failed: Arc<AtomicBool>,
     controls: Option<Arc<DspControls>>,
     output_gain: Option<Arc<OutputGain>>,
-    mut telemetry: Option<SampleTapWriter>,
+    telemetry: Option<LiveTap>,
     mut trace: Option<TraceSender>,
     wake_sink: Option<thread::Thread>,
 ) -> Result<(), String> {
@@ -333,11 +333,9 @@ fn run_engine_configured<E: HopProcessor>(
     let mut fill = 0usize;
     let mut hop_seq = 0u64;
     let mut raw_hop = [0.0f32; HOP];
-    let mut raw_delay = vec![0.0f32; LATENCY_SAMPLES];
-    let mut raw_delay_at = 0usize;
     let mut meter = MeterFold::default();
     engine.reset();
-    if let Some(tap) = telemetry.as_mut() {
+    if let Some(tap) = telemetry.as_ref() {
         tap.reset(current_phase);
     }
 
@@ -352,9 +350,7 @@ fn run_engine_configured<E: HopProcessor>(
             engine.reset();
             current_phase = observed_phase;
             fill = 0;
-            raw_delay.fill(0.0);
-            raw_delay_at = 0;
-            if let Some(tap) = telemetry.as_mut() {
+            if let Some(tap) = telemetry.as_ref() {
                 tap.reset(current_phase);
             }
         }
@@ -375,9 +371,7 @@ fn run_engine_configured<E: HopProcessor>(
             engine.reset();
             current_phase = latest_phase;
             fill = 0;
-            raw_delay.fill(0.0);
-            raw_delay_at = 0;
-            if let Some(tap) = telemetry.as_mut() {
+            if let Some(tap) = telemetry.as_ref() {
                 tap.reset(current_phase);
             }
             continue;
@@ -397,9 +391,7 @@ fn run_engine_configured<E: HopProcessor>(
             engine.reset();
             current_phase = phase.load(Ordering::Acquire);
             fill = 0;
-            raw_delay.fill(0.0);
-            raw_delay_at = 0;
-            if let Some(tap) = telemetry.as_mut() {
+            if let Some(tap) = telemetry.as_ref() {
                 tap.reset(current_phase);
             }
             continue;
@@ -422,9 +414,7 @@ fn run_engine_configured<E: HopProcessor>(
         if phase.load(Ordering::Acquire) != current_phase {
             engine.reset();
             current_phase = phase.load(Ordering::Acquire);
-            raw_delay.fill(0.0);
-            raw_delay_at = 0;
-            if let Some(tap) = telemetry.as_mut() {
+            if let Some(tap) = telemetry.as_ref() {
                 tap.reset(current_phase);
             }
             continue;
@@ -440,14 +430,10 @@ fn run_engine_configured<E: HopProcessor>(
         let gain_mult = output_gain.as_ref().map_or(1.0, |g| g.multiplier());
         meter.push(hop_seq, &raw_hop, &hop_out, gain_mult, engine_mode);
 
-        for (index, &sample) in hop_out.iter().enumerate() {
-            let raw = raw_hop[index];
-            let aligned_raw = raw_delay[raw_delay_at];
-            raw_delay[raw_delay_at] = raw;
-            raw_delay_at = (raw_delay_at + 1) % LATENCY_SAMPLES;
-            if let Some(tap) = telemetry.as_mut() {
-                tap.push_pair(aligned_raw, sample);
-            }
+        if let Some(tap) = telemetry.as_ref() {
+            tap.push_hop(&raw_hop, &hop_out);
+        }
+        for &sample in &hop_out {
             if output
                 .try_push(AudioFrame {
                     sample,

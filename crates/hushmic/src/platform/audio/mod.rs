@@ -17,6 +17,7 @@ pub mod speaker_devices;
 pub mod speakers;
 pub mod telemetry;
 pub mod wasapi_render;
+mod wasapi_id;
 
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
