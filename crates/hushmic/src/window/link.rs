@@ -119,6 +119,12 @@ impl InProcessBackend {
     pub fn wake(&self) {
         (self.wake)();
     }
+
+    /// Clone a lightweight wakeup callback backed by the shared notifier.
+    pub fn wake_fn(&self) -> impl Fn() + Send + Sync + Clone + 'static {
+        let wake = Arc::clone(&self.wake);
+        move || (wake)()
+    }
 }
 
 impl Link {

@@ -332,7 +332,6 @@ fn run_engine_configured<E: HopProcessor>(
     let mut hop_out = [0.0f32; HOP];
     let mut fill = 0usize;
     let mut hop_seq = 0u64;
-    let mut raw_hop = [0.0f32; HOP];
     let mut meter = MeterFold::default();
     engine.reset();
     if let Some(tap) = telemetry.as_ref() {
@@ -381,7 +380,6 @@ fn run_engine_configured<E: HopProcessor>(
         }
 
         hop_in[fill] = frame.sample;
-        raw_hop[fill] = frame.sample;
         fill += 1;
         if fill != HOP {
             continue;
@@ -428,10 +426,10 @@ fn run_engine_configured<E: HopProcessor>(
             _ => EngineMode::Filtering,
         };
         let gain_mult = output_gain.as_ref().map_or(1.0, |g| g.multiplier());
-        meter.push(hop_seq, &raw_hop, &hop_out, gain_mult, engine_mode);
+        meter.push(hop_seq, &hop_in, &hop_out, gain_mult, engine_mode);
 
         if let Some(tap) = telemetry.as_ref() {
-            tap.push_hop(&raw_hop, &hop_out);
+            tap.push_hop(&hop_in, &hop_out);
         }
         for &sample in &hop_out {
             if output

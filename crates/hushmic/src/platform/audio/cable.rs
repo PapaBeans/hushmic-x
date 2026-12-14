@@ -3,7 +3,10 @@
 //! to locate the corresponding MMDEVAPI PnP devnode, then inspect hardware IDs
 //! along its parent chain.
 
-use std::collections::HashSet;
+use std::{
+    collections::HashMap,
+    sync::{Mutex, OnceLock},
+};
 
 use windows::{
     core::PCWSTR,
@@ -63,6 +66,11 @@ pub struct CableEndpoint {
     pub supported_base: bool,
 }
 
+fn cable_cache() -> &'static Mutex<HashMap<String, Option<CableEndpoint>>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, Option<CableEndpoint>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 /// Resolve an opaque WASAPI endpoint ID to a recognized VB-CABLE adapter.
 ///
 /// `Ok(None)` means this is a readable PnP endpoint that is not the supported
@@ -70,6 +78,15 @@ pub struct CableEndpoint {
 /// callers must fail closed rather than treating the endpoint as physical.
 pub fn cable_for_endpoint(endpoint_id: &str) -> Result<Option<CableEndpoint>, String> {
     let clean = endpoint_id.strip_prefix("wasapi:").unwrap_or(endpoint_id);
+    if let Some(cached) = cable_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(clean)
+        .cloned()
+    {
+        return Ok(cached);
+    }
+
     let pnp_id: Vec<u16> = format!("SWD\\MMDEVAPI\\{clean}")
         .encode_utf16()
         .chain(std::iter::once(0))
@@ -84,24 +101,29 @@ pub fn cable_for_endpoint(endpoint_id: &str) -> Result<Option<CableEndpoint>, St
         ));
     }
 
-    let mut visited = HashSet::new();
+    let mut visited = [0u32; 32];
+    let mut visited_len = 0usize;
+    let mut resolved = None;
     for _ in 0..32 {
-        if !visited.insert(node) {
+        if visited[..visited_len].contains(&node) {
             return Err("Windows returned a cycle in the endpoint PnP parent chain".into());
         }
+        visited[visited_len] = node;
+        visited_len += 1;
         let ids = hardware_ids(node)?;
         let (is_vb_audio, supported_base) = classify_hardware_ids(&ids);
         if is_vb_audio {
-            return Ok(Some(CableEndpoint {
+            resolved = Some(CableEndpoint {
                 adapter_id: device_instance_id(node)?,
                 supported_base,
-            }));
+            });
+            break;
         }
         let mut parent = 0u32;
         let result = unsafe { CM_Get_Parent(&mut parent, node, 0) };
         if result != CR_SUCCESS {
             if result == CR_NO_SUCH_DEVNODE {
-                return Ok(None);
+                break;
             }
             return Err(format!(
                 "Windows could not inspect the endpoint's PnP parent chain (configuration result {:#x})",
@@ -110,10 +132,22 @@ pub fn cable_for_endpoint(endpoint_id: &str) -> Result<Option<CableEndpoint>, St
         }
         node = parent;
     }
-    Err("Windows endpoint PnP parent chain exceeded 32 nodes".into())
+    if visited_len == 32 && resolved.is_none() {
+        let mut parent = 0u32;
+        if unsafe { CM_Get_Parent(&mut parent, node, 0) } != CR_NO_SUCH_DEVNODE {
+            return Err("Windows endpoint PnP parent chain exceeded 32 nodes".into());
+        }
+    }
+
+    let mut cache = cable_cache().lock().unwrap_or_else(|e| e.into_inner());
+    if cache.len() >= 128 {
+        cache.clear();
+    }
+    cache.insert(clean.to_owned(), resolved.clone());
+    Ok(resolved)
 }
 
-fn hardware_ids(node: u32) -> Result<Vec<String>, String> {
+pub(super) fn hardware_ids(node: u32) -> Result<Vec<String>, String> {
     let mut ty = DEVPROP_TYPE_STRING_LIST;
     let mut size = 0u32;
     let first = unsafe {
@@ -172,7 +206,7 @@ fn hardware_ids(node: u32) -> Result<Vec<String>, String> {
         .collect())
 }
 
-fn device_instance_id(node: u32) -> Result<String, String> {
+pub(super) fn device_instance_id(node: u32) -> Result<String, String> {
     let mut buffer = vec![0u16; 512];
     let result = unsafe { CM_Get_Device_IDW(node, &mut buffer, 0) };
     if result != CR_SUCCESS {
@@ -239,7 +273,10 @@ pub fn validate_source(source: &EndpointRecord) -> Result<(), String> {
 }
 
 fn is_vb_audio_hardware_id(id: &str) -> bool {
-    id.to_ascii_uppercase().contains("VBAUDIO")
+    const NEEDLE: &[u8; 7] = b"VBAUDIO";
+    id.as_bytes()
+        .windows(NEEDLE.len())
+        .any(|window| window.eq_ignore_ascii_case(NEEDLE))
 }
 
 fn classify_hardware_ids(ids: &[String]) -> (bool, bool) {

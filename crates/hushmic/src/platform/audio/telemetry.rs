@@ -3,7 +3,7 @@
 use hushmic_denoiser::{HOP, LATENCY_SAMPLES};
 
 use std::sync::{
-    atomic::{AtomicU64, Ordering},
+    atomic::{fence, AtomicBool, AtomicU64, Ordering},
     Arc, Mutex, OnceLock,
 };
 
@@ -12,9 +12,15 @@ use std::sync::{
 const TRANSFER_SAMPLES: usize = 48_000 * 2;
 const SNAPSHOT_ATTEMPTS: usize = 2;
 
+#[derive(Default)]
+struct LiveTapInner {
+    active: AtomicBool,
+    slot: Mutex<Option<Recording>>,
+}
+
 /// One per engine. No audio storage is attached until a visible page listens.
 #[derive(Clone, Default)]
-pub struct LiveTap(Arc<Mutex<Option<Recording>>>);
+pub struct LiveTap(Arc<LiveTapInner>);
 
 struct Recording {
     writer: SampleTapWriter,
@@ -31,7 +37,7 @@ pub(crate) struct Subscription {
 impl LiveTap {
     #[cfg(test)]
     pub(crate) fn recording(&self) -> bool {
-        self.0.lock().unwrap().is_some()
+        self.0.slot.lock().unwrap().is_some()
     }
 
     pub(crate) fn subscribe(&self) -> Subscription {
@@ -43,7 +49,12 @@ impl LiveTap {
             // Discard the in-flight hop and output from before the page opened.
             skip: LATENCY_SAMPLES + HOP,
         };
-        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(recording);
+        let previous = {
+            let mut slot = self.0.slot.lock().unwrap_or_else(|e| e.into_inner());
+            self.0.active.store(true, Ordering::Release);
+            slot.replace(recording)
+        };
+        drop(previous);
         Subscription {
             source: self.clone(),
             samples,
@@ -51,7 +62,10 @@ impl LiveTap {
     }
 
     pub(crate) fn reset(&self, generation: u64) {
-        if let Ok(mut slot) = self.0.try_lock() {
+        if !self.0.active.load(Ordering::Relaxed) {
+            return;
+        }
+        if let Ok(mut slot) = self.0.slot.try_lock() {
             if let Some(rec) = slot.as_mut() {
                 rec.writer.reset(generation);
                 rec.delay.fill(0.0);
@@ -64,7 +78,10 @@ impl LiveTap {
     /// Never block or allocate on the DSP thread. Only subscription changes
     /// take this lock; reading the sample ring does not.
     pub(crate) fn push_hop(&self, raw: &[f32; HOP], clean: &[f32; HOP]) {
-        let Ok(mut slot) = self.0.try_lock() else {
+        if !self.0.active.load(Ordering::Relaxed) {
+            return;
+        }
+        let Ok(mut slot) = self.0.slot.try_lock() else {
             return;
         };
         let Some(rec) = slot.as_mut() else { return };
@@ -88,14 +105,25 @@ impl Subscription {
 
 impl Drop for Subscription {
     fn drop(&mut self) {
-        let mut slot = self.source.0.lock().unwrap_or_else(|e| e.into_inner());
-        // A newly opened page may already have replaced this subscription.
-        if slot
-            .as_ref()
-            .is_some_and(|rec| Arc::ptr_eq(&rec.writer.shared, &self.samples.0))
-        {
-            *slot = None;
-        }
+        let removed = {
+            let mut slot = self
+                .source
+                .0
+                .slot
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            // A newly opened page may already have replaced this subscription.
+            if slot
+                .as_ref()
+                .is_some_and(|rec| Arc::ptr_eq(&rec.writer.shared, &self.samples.0))
+            {
+                self.source.0.active.store(false, Ordering::Release);
+                slot.take()
+            } else {
+                None
+            }
+        };
+        drop(removed);
     }
 }
 
@@ -145,13 +173,6 @@ impl SampleTap {
         )
     }
 
-    pub fn writer(&self) -> SampleTapWriter {
-        SampleTapWriter {
-            shared: self.0.clone(),
-            next_sample: self.0.next_sample.load(Ordering::Acquire),
-        }
-    }
-
     pub fn snapshot(&self) -> SampleSnapshot {
         self.snapshot_since(0)
     }
@@ -177,6 +198,7 @@ impl SampleTap {
                     break;
                 }
                 let pair = shared.pairs[slot].load(Ordering::Relaxed);
+                fence(Ordering::Acquire);
                 if shared.sequence[slot].load(Ordering::Acquire) != sample {
                     valid = false;
                     break;

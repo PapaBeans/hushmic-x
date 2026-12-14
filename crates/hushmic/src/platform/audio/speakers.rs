@@ -169,7 +169,7 @@ impl Drop for SpeakerSession {
 #[derive(Default)]
 pub struct SpeakerPoller {
     session: Option<SpeakerSession>,
-    route_key: Option<(String, String)>,
+    route_key: Option<(String, String, String)>,
     pub last_status: Option<SpeakerStatus>,
     generation: u64,
     consecutive_failures: u32,
@@ -196,6 +196,7 @@ impl SpeakerPoller {
             }
             Some(spec) => {
                 let new_key = (
+                    spec.cable_render_id.clone(),
                     spec.cable_capture_id.clone(),
                     spec.physical_render_id.clone(),
                 );
@@ -1204,7 +1205,11 @@ mod tests {
                 commands,
                 worker: Some(worker),
             }),
-            route_key: Some(("wasapi:cap".into(), "wasapi:spk".into())),
+            route_key: Some((
+                "wasapi:cable-ren".into(),
+                "wasapi:cap".into(),
+                "wasapi:spk".into(),
+            )),
             last_status: None,
             generation: 1,
             consecutive_failures: 0,

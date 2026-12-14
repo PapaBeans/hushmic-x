@@ -6,7 +6,7 @@ use std::{collections::BTreeMap, ffi::OsString, os::windows::ffi::OsStringExt};
 use windows::{
     core::{Interface, PCWSTR},
     Win32::{
-        Foundation::RPC_E_CHANGED_MODE,
+        Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER, RPC_E_CHANGED_MODE},
         Media::Audio::{
             eCapture, AudioSessionStateActive, IAudioSessionControl2, IAudioSessionEnumerator,
             IAudioSessionManager2, IMMDevice, IMMDeviceEnumerator, IMMEndpoint, MMDeviceEnumerator,
@@ -227,19 +227,36 @@ fn session_display_name(session: &IAudioSessionControl2) -> Option<String> {
 
 fn process_name(pid: u32) -> Option<String> {
     let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
-    let mut buffer = vec![0u16; 32_768];
-    let mut length = buffer.len() as u32;
+    let mut stack = [0u16; 512];
+    let mut length = stack.len() as u32;
     let queried = unsafe {
         QueryFullProcessImageNameW(
             process,
             PROCESS_NAME_FORMAT(0),
-            windows::core::PWSTR(buffer.as_mut_ptr()),
+            windows::core::PWSTR(stack.as_mut_ptr()),
             &mut length,
         )
     };
-    unsafe { windows::Win32::Foundation::CloseHandle(process) }.ok()?;
-    queried.ok()?;
-    let path = OsString::from_wide(&buffer[..length as usize]);
+    let mut heap = Vec::new();
+    let wide_path: Option<&[u16]> = match queried {
+        Ok(()) => Some(&stack[..length as usize]),
+        Err(error) if error.code() == ERROR_INSUFFICIENT_BUFFER.to_hresult() => {
+            heap.resize(32_768, 0);
+            let mut heap_len = heap.len() as u32;
+            let retry = unsafe {
+                QueryFullProcessImageNameW(
+                    process,
+                    PROCESS_NAME_FORMAT(0),
+                    windows::core::PWSTR(heap.as_mut_ptr()),
+                    &mut heap_len,
+                )
+            };
+            retry.ok().map(|()| &heap[..heap_len as usize])
+        }
+        Err(_) => None,
+    };
+    unsafe { CloseHandle(process) }.ok()?;
+    let path = OsString::from_wide(wide_path?);
     let name = std::path::Path::new(&path)
         .file_name()?
         .to_string_lossy()

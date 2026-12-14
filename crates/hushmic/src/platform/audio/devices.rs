@@ -103,6 +103,7 @@ pub fn cable_health() -> CableHealth {
 }
 
 pub fn find_capture_device(id: &str) -> Result<cpal::Device, String> {
+    let target = id.strip_prefix("wasapi:").unwrap_or(id);
     let host = cpal::host_from_id(cpal::HostId::Wasapi)
         .map_err(|e| format!("WASAPI host unavailable: {e}"))?;
     let devices = host
@@ -111,7 +112,7 @@ pub fn find_capture_device(id: &str) -> Result<cpal::Device, String> {
     for dev in devices {
         let dev_id = device_id(&dev)
             .map_err(|e| format!("reading capture endpoint ID: {e}"))?;
-        if dev_id.to_string() == id || dev_id.1 == id {
+        if dev_id.1 == target {
             return Ok(dev);
         }
     }
@@ -119,6 +120,7 @@ pub fn find_capture_device(id: &str) -> Result<cpal::Device, String> {
 }
 
 pub fn find_render_device(id: &str) -> Result<cpal::Device, String> {
+    let target = id.strip_prefix("wasapi:").unwrap_or(id);
     let host = cpal::host_from_id(cpal::HostId::Wasapi)
         .map_err(|e| format!("WASAPI host unavailable: {e}"))?;
     let devices = host
@@ -127,7 +129,7 @@ pub fn find_render_device(id: &str) -> Result<cpal::Device, String> {
     for dev in devices {
         let dev_id = device_id(&dev)
             .map_err(|e| format!("reading render endpoint ID: {e}"))?;
-        if dev_id.to_string() == id || dev_id.1 == id {
+        if dev_id.1 == target {
             return Ok(dev);
         }
     }

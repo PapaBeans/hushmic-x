@@ -1,19 +1,22 @@
 //! WASAPI render endpoint classification and VB-CABLE playback pair verification
 //! for HushMic Speakers.
 
-use std::collections::HashSet;
+use std::{
+    collections::HashMap,
+    sync::{Mutex, OnceLock},
+};
 
 use cpal::traits::{DeviceTrait, HostTrait};
 use windows::core::PCWSTR;
 use windows::Win32::Devices::DeviceAndDriverInstallation::{
-    CM_Get_DevNode_PropertyW, CM_Get_Device_IDW, CM_Get_Parent, CM_Locate_DevNodeW,
-    CM_LOCATE_DEVNODE_NORMAL, CR_BUFFER_SMALL, CR_NO_SUCH_DEVNODE, CR_NO_SUCH_VALUE, CR_SUCCESS,
+    CM_Get_Parent, CM_Locate_DevNodeW, CM_LOCATE_DEVNODE_NORMAL, CR_NO_SUCH_DEVNODE, CR_SUCCESS,
 };
-use windows::Win32::Devices::Properties::{DEVPKEY_Device_HardwareIds, DEVPROP_TYPE_STRING_LIST};
 
 use crate::appstate::OutputDevice;
 
-use super::cable::{cable_for_endpoint, validate_pair, EndpointRecord, Flow};
+use super::cable::{
+    cable_for_endpoint, device_instance_id, hardware_ids, validate_pair, EndpointRecord, Flow,
+};
 use super::wasapi_id::device_id;
 
 /// Opaque WASAPI endpoint identifier (prefixed `wasapi:{...}` matching `cpal::DeviceId::to_string()`).
@@ -190,10 +193,23 @@ impl SpeakerDevices {
     }
 }
 
+fn physical_adapter_cache() -> &'static Mutex<HashMap<String, Option<String>>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, Option<String>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 fn physical_audio_adapter_id(endpoint_id: &str) -> Result<Option<String>, String> {
     let clean = endpoint_id.strip_prefix("wasapi:").unwrap_or(endpoint_id);
     if clean.is_empty() {
         return Ok(None);
+    }
+    if let Some(cached) = physical_adapter_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(clean)
+        .cloned()
+    {
+        return Ok(cached);
     }
     let pnp_id: Vec<u16> = format!("SWD\\MMDEVAPI\\{clean}")
         .encode_utf16()
@@ -209,19 +225,24 @@ fn physical_audio_adapter_id(endpoint_id: &str) -> Result<Option<String>, String
         ));
     }
 
-    let mut visited = HashSet::new();
+    let mut visited = [0u32; 32];
+    let mut visited_len = 0usize;
+    let mut resolved = None;
     for _ in 0..32 {
-        if !visited.insert(node) {
+        if visited[..visited_len].contains(&node) {
             return Err("Windows returned a cycle in the render endpoint PnP chain".into());
         }
+        visited[visited_len] = node;
+        visited_len += 1;
         let ids = hardware_ids(node)?;
         if ids.iter().any(|id| is_physical_audio_hardware_id(id)) {
-            return instance_id(node).map(Some);
+            resolved = Some(device_instance_id(node)?);
+            break;
         }
         let mut parent = 0u32;
         let result = unsafe { CM_Get_Parent(&mut parent, node, 0) };
         if result == CR_NO_SUCH_DEVNODE {
-            return Ok(None);
+            break;
         }
         if result != CR_SUCCESS {
             return Err(format!(
@@ -231,94 +252,39 @@ fn physical_audio_adapter_id(endpoint_id: &str) -> Result<Option<String>, String
         }
         node = parent;
     }
-    Err("Windows render endpoint PnP ancestry exceeded 32 nodes".into())
+    if visited_len == 32 && resolved.is_none() {
+        let mut parent = 0u32;
+        if unsafe { CM_Get_Parent(&mut parent, node, 0) } != CR_NO_SUCH_DEVNODE {
+            return Err("Windows render endpoint PnP ancestry exceeded 32 nodes".into());
+        }
+    }
+
+    let mut cache = physical_adapter_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if cache.len() >= 128 {
+        cache.clear();
+    }
+    cache.insert(clean.to_owned(), resolved.clone());
+    Ok(resolved)
 }
 
 fn is_physical_audio_hardware_id(id: &str) -> bool {
-    let upper = id.to_ascii_uppercase();
-    [
-        "HDAUDIO\\",
-        "INTELAUDIO\\",
-        "USB\\VID_",
-        "BTHENUM\\",
-        "BTHHFENUM\\",
-        "PCI\\VEN_",
-        "ACPI\\",
-    ]
-    .iter()
-    .any(|prefix| upper.starts_with(prefix))
-}
-
-fn hardware_ids(node: u32) -> Result<Vec<String>, String> {
-    let mut ty = DEVPROP_TYPE_STRING_LIST;
-    let mut size = 0u32;
-    let first = unsafe {
-        CM_Get_DevNode_PropertyW(
-            node,
-            &DEVPKEY_Device_HardwareIds,
-            &mut ty,
-            None,
-            &mut size,
-            0,
-        )
-    };
-    if size == 0 {
-        if first == CR_SUCCESS || first == CR_NO_SUCH_VALUE {
-            return Ok(Vec::new());
-        }
-        if first != CR_BUFFER_SMALL {
-            return Err(format!(
-                "Windows did not expose PnP hardware IDs ({:#x})",
-                first.0
-            ));
-        }
-    }
-    let mut bytes = vec![0u8; size as usize];
-    let result = unsafe {
-        CM_Get_DevNode_PropertyW(
-            node,
-            &DEVPKEY_Device_HardwareIds,
-            &mut ty,
-            Some(bytes.as_mut_ptr()),
-            &mut size,
-            0,
-        )
-    };
-    if result == CR_NO_SUCH_VALUE {
-        return Ok(Vec::new());
-    }
-    if result != CR_SUCCESS {
-        return Err(format!(
-            "Windows could not read PnP hardware IDs ({:#x})",
-            result.0
-        ));
-    }
-    bytes.truncate((size as usize).min(bytes.len()));
-    if ty != DEVPROP_TYPE_STRING_LIST || !bytes.len().is_multiple_of(2) {
-        return Err("Windows returned PnP hardware IDs in an unexpected format".into());
-    }
-    let words: Vec<u16> = bytes
-        .chunks_exact(2)
-        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
-        .collect();
-    Ok(words
-        .split(|word| *word == 0)
-        .filter(|part| !part.is_empty())
-        .map(String::from_utf16_lossy)
-        .collect())
-}
-
-fn instance_id(node: u32) -> Result<String, String> {
-    let mut buffer = vec![0u16; 512];
-    let result = unsafe { CM_Get_Device_IDW(node, &mut buffer, 0) };
-    if result != CR_SUCCESS {
-        return Err(format!(
-            "Windows could not read physical audio adapter identity ({:#x})",
-            result.0
-        ));
-    }
-    let end = buffer.iter().position(|c| *c == 0).unwrap_or(buffer.len());
-    Ok(String::from_utf16_lossy(&buffer[..end]))
+    const PREFIXES: [&[u8]; 7] = [
+        b"HDAUDIO\\",
+        b"INTELAUDIO\\",
+        b"USB\\VID_",
+        b"BTHENUM\\",
+        b"BTHHFENUM\\",
+        b"PCI\\VEN_",
+        b"ACPI\\",
+    ];
+    let bytes = id.as_bytes();
+    PREFIXES.iter().any(|prefix| {
+        bytes
+            .get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+    })
 }
 
 #[cfg(test)]

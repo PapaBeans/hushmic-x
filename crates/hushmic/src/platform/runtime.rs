@@ -10,6 +10,8 @@ use std::sync::{mpsc, Arc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+
 use hushmic_core::output_gain::normalize_output_gain_db;
 use hushmic_core::types::{AudioSource, EngineTier, Look, NotifyProblem, RunMode};
 use hushmic_denoiser::{Inference as DenoiserInference, Mode as DspMode};
@@ -293,6 +295,17 @@ impl State {
         }
     }
 
+    fn note_route_change(&mut self, previous_route: &RouteIdentity) {
+        let current_route = self.route_identity();
+        if *previous_route != current_route {
+            if self.engine.is_some() {
+                self.audio_dirty = true;
+            } else if current_route.microphone.is_some() && current_route.cable.is_some() {
+                self.retry_at = None;
+            }
+        }
+    }
+
     fn poll_slow(&mut self) {
         self.look = registry::system_look();
         if !self.opts.probe_audio {
@@ -330,9 +343,7 @@ impl State {
                 self.cable_error = Some(e);
             }
         }
-        if self.engine.is_some() && previous_route != self.route_identity() {
-            self.audio_dirty = true;
-        }
+        self.note_route_change(&previous_route);
         if self.cfg.enabled && self.engine.is_some() {
             if let Some(pair) = self.cable.as_ref() {
                 let ListenerSnapshot { apps, .. } = listeners::enumerate(&pair.capture_id);
@@ -470,11 +481,7 @@ impl State {
         } else {
             None
         };
-        let wake_fn = {
-            // InProcessBackend is not Clone; wake safely via lightweight closure
-            || {}
-        };
-        let _ = backend;
+        let wake_fn = backend.wake_fn();
         self.speakers.sync_spec(spec, &wake_fn);
     }
 
@@ -883,6 +890,23 @@ impl State {
     }
 }
 
+struct MtaComGuard(bool);
+
+impl MtaComGuard {
+    fn init() -> Self {
+        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        Self(hr.is_ok())
+    }
+}
+
+impl Drop for MtaComGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
 fn run_loop(
     cfg: Config,
     ui: UiState,
@@ -891,6 +915,7 @@ fn run_loop(
     stop: Arc<AtomicBool>,
     quit_requested: Arc<AtomicBool>,
 ) {
+    let _com = MtaComGuard::init();
     let ffmpeg = if opts.probe_audio {
         Ffmpeg::find()
     } else {
@@ -994,6 +1019,7 @@ fn run_loop(
                 st.last_error = Some(err);
                 st.retry_at = Some(Instant::now() + Duration::from_secs(1));
                 st.why = Start::Recovery;
+                st.last_slow_poll = Instant::now() - SLOW_POLL_INTERVAL;
             }
         }
 
@@ -1100,6 +1126,92 @@ mod tests {
             }),
         );
         assert_ne!(before, after);
+    }
+
+    fn test_state(mics: &[&str], default_mic: Option<&str>, cable: Option<CablePair>) -> State {
+        let cfg = Config::default();
+        let ui = UiState::default();
+        let opts = RuntimeOptions {
+            probe_audio: false,
+            persist: false,
+            ..RuntimeOptions::default()
+        };
+        let (tx, _rx) = mpsc::channel();
+        let spawner = Box::new(Processes::this_binary(move |ev| {
+            let _ = tx.send(ev);
+        }));
+        let jobs = Jobs::new(
+            std::env::temp_dir(),
+            State::files_engine_choice(&cfg, &None),
+            spawner,
+        );
+        State {
+            cfg,
+            ui,
+            opts,
+            mode: RunMode::Suppress,
+            unmute_to: RunMode::Suppress,
+            lifecycle: Lifecycle::default(),
+            generation: 0,
+            why: Start::Launch,
+            engine: None,
+            last_error: None,
+            retry_at: None,
+            mics: mics.iter().map(|name| mic(name)).collect(),
+            seen: HashMap::new(),
+            slots: HashMap::new(),
+            default_mic: default_mic.map(str::to_owned),
+            cable,
+            cable_error: None,
+            using: Vec::new(),
+            mic_clipping: false,
+            ui_focused: false,
+            ui_shows: None,
+            look: registry::system_look(),
+            jobs,
+            notifier: Notifier::new(),
+            last_slow_poll: Instant::now(),
+            audio_dirty: false,
+            #[cfg(feature = "speakers")]
+            speakers: SpeakerPoller::default(),
+            #[cfg(feature = "speakers")]
+            speaker_outputs: Vec::new(),
+            #[cfg(feature = "speakers")]
+            speaker_default: None,
+            #[cfg(feature = "speakers")]
+            speakers_hold: false,
+        }
+    }
+
+    #[test]
+    fn route_change_clears_retry_backoff_only_when_a_usable_route_exists() {
+        let pair = CablePair {
+            capture_id: "cap".into(),
+            render_id: "ren".into(),
+            adapter_id: "adp".into(),
+        };
+        let mut st = test_state(&["mic-a", "mic-b"], Some("mic-a"), Some(pair.clone()));
+        let backoff = Instant::now() + Duration::from_secs(5);
+        st.retry_at = Some(backoff);
+
+        let prev = st.route_identity();
+        st.mics = vec![mic("mic-b")];
+        st.default_mic = Some("mic-b".into());
+        st.note_route_change(&prev);
+        assert!(st.retry_at.is_none());
+
+        // Switching to no available microphone must keep retry backoff intact.
+        st.retry_at = Some(backoff);
+        let prev = st.route_identity();
+        st.mics.clear();
+        st.default_mic = None;
+        st.note_route_change(&prev);
+        assert_eq!(st.retry_at, Some(backoff));
+
+        // Unchanged route must also keep backoff intact.
+        let prev = st.route_identity();
+        st.note_route_change(&prev);
+        assert_eq!(st.retry_at, Some(backoff));
     }
 
     #[test]

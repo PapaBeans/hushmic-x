@@ -861,6 +861,7 @@ impl WindowsBackend {
         self.rolling.clear();
         self.level.reset();
         self.columns_moved = true;
+        self.state.on_event(Event::Level(Level::default()));
         self.state.on_event(Event::Buffered(0.0));
     }
 
