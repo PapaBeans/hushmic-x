@@ -1,9 +1,9 @@
 //! Windows system tray integration backed by `tray-icon` and shared PNG assets
 //! from `crate::branding`.
 
-use std::sync::{mpsc, Arc, RwLock};
-use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
@@ -42,15 +42,89 @@ pub struct TraySnapshot {
     pub attention: Option<String>,
 }
 
+enum RawTrayEvent {
+    Show,
+    Menu(String),
+}
+
+struct TrayDispatch {
+    id: u64,
+    tx: mpsc::Sender<RawTrayEvent>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+}
+
+static NEXT_DISPATCH_ID: AtomicU64 = AtomicU64::new(1);
+
+fn dispatch_slot() -> &'static Mutex<Option<TrayDispatch>> {
+    static SLOT: OnceLock<Mutex<Option<TrayDispatch>>> = OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(None))
+}
+
+fn dispatch_raw(event: RawTrayEvent) {
+    let wake = {
+        let slot = dispatch_slot().lock().unwrap_or_else(|e| e.into_inner());
+        match slot.as_ref() {
+            Some(dispatch) if dispatch.tx.send(event).is_ok() => Some(Arc::clone(&dispatch.wake)),
+            _ => None,
+        }
+    };
+    if let Some(wake) = wake {
+        wake();
+    }
+}
+
+fn ensure_event_handlers_registered() {
+    static REGISTERED: OnceLock<()> = OnceLock::new();
+    REGISTERED.get_or_init(|| {
+        TrayIconEvent::set_event_handler(Some(|event| {
+            if matches!(
+                event,
+                TrayIconEvent::Click {
+                    button: MouseButton::Left,
+                    button_state: MouseButtonState::Up,
+                    ..
+                }
+            ) {
+                dispatch_raw(RawTrayEvent::Show);
+            }
+        }));
+        MenuEvent::set_event_handler(Some(|event: MenuEvent| {
+            dispatch_raw(RawTrayEvent::Menu(event.id.0));
+        }));
+    });
+}
+
 /// Owns the Windows taskbar notification icon and dispatches menu/click events
 /// back to the UI thread.
 pub struct Tray {
+    dispatch_id: u64,
     icon: TrayIcon,
-    actions: mpsc::Receiver<TrayAction>,
-    stop_events: mpsc::Sender<()>,
-    worker: Option<JoinHandle<()>>,
+    actions: mpsc::Receiver<RawTrayEvent>,
     last_snapshot: TraySnapshot,
     menu: TrayMenu,
+}
+
+#[derive(Clone, Copy)]
+enum ChoiceKind {
+    Mode(Mode),
+    Model(Model),
+    Strength(Strength),
+}
+
+impl ChoiceKind {
+    fn matches(self, snapshot: &TraySnapshot) -> bool {
+        match self {
+            Self::Mode(mode) => snapshot.mode == mode,
+            Self::Model(model) => snapshot.model == model,
+            Self::Strength(strength) => snapshot.strength == strength,
+        }
+    }
+}
+
+struct Choice {
+    item: MenuItem,
+    label: &'static str,
+    kind: ChoiceKind,
 }
 
 /// Windows delivers only 16 bits of a menu command ID. Reuse handles so
@@ -59,108 +133,117 @@ pub struct Tray {
 struct TrayMenu {
     menu: Menu,
     visible_item: MenuItem,
-    choices: Vec<(MenuItem, String)>,
+    choices: Vec<Choice>,
     microphone_menu: Submenu,
     default_microphone: MenuItem,
     microphone_slots: Vec<MicrophoneMenuSlot>,
-    slot_actions: Arc<RwLock<Vec<Option<String>>>>,
+    slot_index: HashMap<String, usize>,
+    active_slots: Vec<Option<String>>,
 }
 
 struct MicrophoneMenuSlot {
     item: MenuItem,
     microphone_id: String,
+    last_label: String,
+    displayed_text: String,
+    enabled: bool,
 }
 
 impl Tray {
-    /// Create the Windows tray icon on the UI thread and start an event pump
-    /// that wakes the window whenever a menu item or left click arrives.
-    pub fn spawn(initial: TraySnapshot, wake: impl Fn() + Send + 'static) -> Result<Self, String> {
+    /// Create the Windows tray icon on the UI thread and register push-based
+    /// handlers that wake the active UI/message loop when events arrive.
+    pub fn spawn(
+        initial: TraySnapshot,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> Result<Self, String> {
+        ensure_event_handlers_registered();
         let (action_tx, actions) = mpsc::channel();
+        let dispatch_id = NEXT_DISPATCH_ID.fetch_add(1, Ordering::Relaxed);
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(wake);
+        *dispatch_slot().lock().unwrap_or_else(|e| e.into_inner()) = Some(TrayDispatch {
+            id: dispatch_id,
+            tx: action_tx,
+            wake,
+        });
+
         let menu = TrayMenu::new(&initial);
-        let initial_icon = icon_for_snapshot(&initial)?;
+        let initial_icon = match icon_for_snapshot(&initial) {
+            Ok(icon) => icon,
+            Err(err) => {
+                Self::clear_dispatch(dispatch_id);
+                return Err(err);
+            }
+        };
         let builder = TrayIconBuilder::new()
             .with_tooltip(tooltip_for(&initial))
             .with_icon(initial_icon)
             .with_menu(Box::new(menu.menu.clone()))
             .with_menu_on_left_click(false);
-        let icon = builder
-            .build()
-            .map_err(|e| format!("Creating the HushMic notification icon failed: {e}"))?;
-
-        let (stop_events, stop_rx) = mpsc::channel();
-        let slot_actions = Arc::clone(&menu.slot_actions);
-        let dispatch = move |action: TrayAction| {
-            if action_tx.send(action).is_err() {
-                return false;
+        let icon = match builder.build() {
+            Ok(icon) => icon,
+            Err(e) => {
+                Self::clear_dispatch(dispatch_id);
+                return Err(format!("Creating the HushMic notification icon failed: {e}"));
             }
-            wake();
-            true
         };
-        let worker = thread::Builder::new()
-            .name("hushmic-tray-events".into())
-            .spawn(move || loop {
-                if stop_rx.try_recv().is_ok() {
-                    break;
-                }
-                if let Ok(event) = TrayIconEvent::receiver().try_recv() {
-                    let left_click = matches!(
-                        event,
-                        TrayIconEvent::Click {
-                            button: MouseButton::Left,
-                            button_state: MouseButtonState::Up,
-                            ..
-                        }
-                    );
-                    if left_click && !dispatch(TrayAction::Show) {
-                        break;
-                    }
-                }
-                if let Ok(event) = MenuEvent::receiver().recv_timeout(Duration::from_millis(50)) {
-                    let id = event.id.0.as_str();
-                    if let Some(action) = action_for_id_with_slots(id, &slot_actions) {
-                        if !dispatch(action) {
-                            break;
-                        }
-                    }
-                }
-            })
-            .map_err(|e| format!("Starting the tray event worker failed: {e}"))?;
 
         Ok(Self {
+            dispatch_id,
             icon,
             actions,
-            stop_events,
-            worker: Some(worker),
             last_snapshot: initial,
             menu,
         })
     }
 
-    /// Update the menu, icon, and tooltip whenever `snapshot` changes.
+    fn clear_dispatch(dispatch_id: u64) {
+        let mut slot = dispatch_slot().lock().unwrap_or_else(|e| e.into_inner());
+        if slot.as_ref().is_some_and(|d| d.id == dispatch_id) {
+            *slot = None;
+        }
+    }
+
+    /// Underlying Win32 HWND owned by the notification icon.
+    pub fn hwnd(&self) -> isize {
+        self.icon.window_handle() as isize
+    }
+
+    /// Update changed menu entries, icon, and tooltip when `snapshot` differs.
     pub fn publish(&mut self, snapshot: &TraySnapshot) {
         if &self.last_snapshot == snapshot {
             return;
         }
-        self.last_snapshot = snapshot.clone();
-        self.menu.publish(snapshot);
-        if let Ok(icon) = icon_for_snapshot(snapshot) {
-            let _ = self.icon.set_icon(Some(icon));
+        let prev = std::mem::replace(&mut self.last_snapshot, snapshot.clone());
+        self.menu.publish(&prev, snapshot);
+        if prev.mode != snapshot.mode || prev.attention.is_some() != snapshot.attention.is_some() {
+            if let Ok(icon) = icon_for_snapshot(snapshot) {
+                let _ = self.icon.set_icon(Some(icon));
+            }
         }
-        let _ = self.icon.set_tooltip(Some(tooltip_for(snapshot)));
+        if prev.mode != snapshot.mode || prev.attention != snapshot.attention {
+            let _ = self.icon.set_tooltip(Some(tooltip_for(snapshot)));
+        }
     }
 
     /// Non-blocking poll of pending tray actions.
     pub fn try_recv(&self) -> Option<TrayAction> {
-        self.actions.try_recv().ok()
+        while let Ok(raw) = self.actions.try_recv() {
+            match raw {
+                RawTrayEvent::Show => return Some(TrayAction::Show),
+                RawTrayEvent::Menu(id) => {
+                    if let Some(action) = self.menu.action_for_id(&id) {
+                        return Some(action);
+                    }
+                }
+            }
+        }
+        None
     }
 }
 
 impl Drop for Tray {
     fn drop(&mut self) {
-        let _ = self.stop_events.send(());
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
+        Self::clear_dispatch(self.dispatch_id);
     }
 }
 
@@ -200,19 +283,25 @@ fn action_for_id(id: &str) -> Option<TrayAction> {
     })
 }
 
-fn action_for_id_with_slots(id: &str, slots: &RwLock<Vec<Option<String>>>) -> Option<TrayAction> {
+fn action_for_id_with_slots(id: &str, slots: &[Option<String>]) -> Option<TrayAction> {
     if let Some(index) = id
         .strip_prefix(ENDPOINT_MENU_PREFIX)
         .and_then(|s| s.parse::<usize>().ok())
     {
         return slots
-            .read()
-            .ok()?
             .get(index)?
             .as_ref()
             .map(|id| TrayAction::SelectMicrophone(Some(id.clone())));
     }
     action_for_id(id)
+}
+
+fn choice_text(label: &str, selected: bool) -> String {
+    if selected {
+        format!("✓ {label}")
+    } else {
+        label.to_owned()
+    }
 }
 
 impl TrayMenu {
@@ -222,7 +311,7 @@ impl TrayMenu {
         let _ = menu.append(&show);
         let hide = MenuItem::with_id(
             "hushmic.hide",
-            "Minimize HushMic",
+            "Hide to tray",
             snapshot.window_visible,
             None,
         );
@@ -239,9 +328,10 @@ impl TrayMenu {
             ("hushmic.mode.mute", "Mute", Mode::Mute),
             ("hushmic.mode.off", "Off", Mode::Off),
         ] {
-            let item = choice_item(id, label, snapshot.mode == mode);
+            let kind = ChoiceKind::Mode(mode);
+            let item = choice_item(id, label, kind.matches(snapshot));
             let _ = modes.append(&item);
-            choices.push((item, label.to_owned()));
+            choices.push(Choice { item, label, kind });
         }
         let _ = menu.append(&modes);
 
@@ -259,9 +349,10 @@ impl TrayMenu {
             ("hushmic.model.quality", "Quality", Model::Quality),
             ("hushmic.model.light", "Light", Model::Light),
         ] {
-            let item = choice_item(id, label, snapshot.model == model);
+            let kind = ChoiceKind::Model(model);
+            let item = choice_item(id, label, kind.matches(snapshot));
             let _ = models.append(&item);
-            choices.push((item, label.to_owned()));
+            choices.push(Choice { item, label, kind });
         }
         let _ = menu.append(&models);
 
@@ -272,9 +363,10 @@ impl TrayMenu {
             ("hushmic.strength.strong", "Strong", Strength::Strong),
             ("hushmic.strength.maximum", "Maximum", Strength::Maximum),
         ] {
-            let item = choice_item(id, label, snapshot.strength == strength);
+            let kind = ChoiceKind::Strength(strength);
+            let item = choice_item(id, label, kind.matches(snapshot));
             let _ = strengths.append(&item);
-            choices.push((item, label.to_owned()));
+            choices.push(Choice { item, label, kind });
         }
         let _ = menu.append(&strengths);
 
@@ -289,95 +381,101 @@ impl TrayMenu {
             microphone_menu: microphones,
             default_microphone: default,
             microphone_slots: Vec::new(),
-            slot_actions: Arc::new(RwLock::new(Vec::new())),
+            slot_index: HashMap::new(),
+            active_slots: Vec::new(),
         };
-        state.publish(snapshot);
+        state.sync_microphones(snapshot);
         state
     }
 
-    fn publish(&mut self, snapshot: &TraySnapshot) {
-        self.visible_item.set_enabled(snapshot.window_visible);
-        for (item, label) in &self.choices {
-            let selected = match item.id().0.as_str() {
-                "hushmic.mode.suppress" => snapshot.mode == Mode::Suppress,
-                "hushmic.mode.bypass" => snapshot.mode == Mode::Bypass,
-                "hushmic.mode.mute" => snapshot.mode == Mode::Mute,
-                "hushmic.mode.off" => snapshot.mode == Mode::Off,
-                "hushmic.model.quality" => snapshot.model == Model::Quality,
-                "hushmic.model.light" => snapshot.model == Model::Light,
-                "hushmic.strength.gentle" => snapshot.strength == Strength::Gentle,
-                "hushmic.strength.medium" => snapshot.strength == Strength::Medium,
-                "hushmic.strength.strong" => snapshot.strength == Strength::Strong,
-                "hushmic.strength.maximum" => snapshot.strength == Strength::Maximum,
-                _ => false,
-            };
-            item.set_text(if selected {
-                format!("✓ {label}")
-            } else {
-                label.clone()
-            });
-        }
-        self.default_microphone
-            .set_text(if snapshot.selected_microphone.is_none() {
-                "✓ System default"
-            } else {
-                "System default"
-            });
+    fn action_for_id(&self, id: &str) -> Option<TrayAction> {
+        action_for_id_with_slots(id, &self.active_slots)
+    }
 
+    fn publish(&mut self, prev: &TraySnapshot, snapshot: &TraySnapshot) {
+        if prev.window_visible != snapshot.window_visible {
+            self.visible_item.set_enabled(snapshot.window_visible);
+        }
+        for choice in &self.choices {
+            let was_selected = choice.kind.matches(prev);
+            let is_selected = choice.kind.matches(snapshot);
+            if was_selected != is_selected {
+                choice.item.set_text(choice_text(choice.label, is_selected));
+            }
+        }
+        if prev.selected_microphone.is_none() != snapshot.selected_microphone.is_none() {
+            self.default_microphone
+                .set_text(choice_text(
+                    "System default",
+                    snapshot.selected_microphone.is_none(),
+                ));
+        }
+        if prev.microphones != snapshot.microphones
+            || prev.selected_microphone != snapshot.selected_microphone
+        {
+            self.sync_microphones(snapshot);
+        }
+    }
+
+    fn sync_microphones(&mut self, snapshot: &TraySnapshot) {
+        let mut active_slots = vec![None; self.microphone_slots.len()];
         for microphone in &snapshot.microphones {
-            if !self
-                .microphone_slots
-                .iter()
-                .any(|slot| slot.microphone_id == microphone.id)
-            {
+            let index = if let Some(&existing) = self.slot_index.get(&microphone.id) {
+                existing
+            } else {
                 let index = self.microphone_slots.len();
                 let item =
                     MenuItem::with_id(format!("{ENDPOINT_MENU_PREFIX}{index}"), "", false, None);
                 let _ = self.microphone_menu.append(&item);
+                self.slot_index.insert(microphone.id.clone(), index);
                 self.microphone_slots.push(MicrophoneMenuSlot {
                     item,
                     microphone_id: microphone.id.clone(),
+                    last_label: microphone.label.clone(),
+                    displayed_text: String::new(),
+                    enabled: false,
                 });
+                active_slots.push(None);
+                index
+            };
+            let slot = &mut self.microphone_slots[index];
+            slot.last_label.clone_from(&microphone.label);
+            let selected =
+                snapshot.selected_microphone.as_deref() == Some(microphone.id.as_str());
+            let next_text = choice_text(&microphone.label, selected);
+            if slot.displayed_text != next_text {
+                slot.item.set_text(&next_text);
+                slot.displayed_text = next_text;
             }
-        }
-        let mut current_slots = vec![None; self.microphone_slots.len()];
-        for microphone in &snapshot.microphones {
-            if let Some((index, slot)) = self
-                .microphone_slots
-                .iter()
-                .enumerate()
-                .find(|(_, slot)| slot.microphone_id == microphone.id)
-            {
-                let selected =
-                    snapshot.selected_microphone.as_deref() == Some(microphone.id.as_str());
-                slot.item.set_text(if selected {
-                    format!("✓ {}", microphone.label)
-                } else {
-                    microphone.label.clone()
-                });
+            if !slot.enabled {
                 slot.item.set_enabled(true);
-                current_slots[index] = Some(microphone.id.clone());
+                slot.enabled = true;
+            }
+            active_slots[index] = Some(slot.microphone_id.clone());
+        }
+        for (index, slot) in self.microphone_slots.iter_mut().enumerate() {
+            if active_slots[index].is_none() {
+                let next_text = if slot.last_label.is_empty() {
+                    "Unavailable microphone".to_owned()
+                } else {
+                    format!("{} (unavailable)", slot.last_label)
+                };
+                if slot.displayed_text != next_text {
+                    slot.item.set_text(&next_text);
+                    slot.displayed_text = next_text;
+                }
+                if slot.enabled {
+                    slot.item.set_enabled(false);
+                    slot.enabled = false;
+                }
             }
         }
-        for (index, slot) in self.microphone_slots.iter().enumerate() {
-            if current_slots[index].is_none() {
-                slot.item.set_text("Unavailable microphone");
-                slot.item.set_enabled(false);
-            }
-        }
-        if let Ok(mut slots) = self.slot_actions.write() {
-            *slots = current_slots;
-        }
+        self.active_slots = active_slots;
     }
 }
 
 fn choice_item(id: impl Into<tray_icon::menu::MenuId>, label: &str, selected: bool) -> MenuItem {
-    let label = if selected {
-        format!("✓ {label}")
-    } else {
-        label.to_owned()
-    };
-    MenuItem::with_id(id, label, true, None)
+    MenuItem::with_id(id, choice_text(label, selected), true, None)
 }
 
 fn icon_for_snapshot(snapshot: &TraySnapshot) -> Result<Icon, String> {
@@ -391,10 +489,7 @@ fn icon_for_snapshot(snapshot: &TraySnapshot) -> Result<Icon, String> {
             Mode::Off => "hushmic-tray-off",
         }
     };
-    let frames = crate::branding::tray_icon_rgba(name);
-    let (w, h, rgba) = frames
-        .into_iter()
-        .max_by_key(|(w, _, _)| *w)
+    let (w, h, rgba) = crate::branding::tray_icon_rgba_largest(name)
         .ok_or_else(|| format!("missing branding tray icon assets for {name}"))?;
     Icon::from_rgba(rgba, w, h).map_err(|e| format!("Creating the HushMic tray glyph failed: {e}"))
 }
@@ -431,6 +526,10 @@ mod tests {
             Some("wasapi:chat"),
         ));
         let items = state.menu.items();
+        assert!(items
+            .iter()
+            .filter_map(|item| item.as_menuitem())
+            .any(|item| item.id().0 == "hushmic.hide" && item.text() == "Hide to tray"));
         let submenu_actions: Vec<_> = items
             .iter()
             .filter_map(|item| item.as_submenu())
@@ -443,7 +542,7 @@ mod tests {
                         let text = item.text();
                         Some((
                             text.strip_prefix("✓ ")?.to_owned(),
-                            action_for_id_with_slots(&item.id().0, &state.slot_actions)?,
+                            state.action_for_id(&item.id().0)?,
                         ))
                     })
                     .collect();
@@ -485,6 +584,7 @@ mod tests {
             ],
             Some("mic-b"),
         );
+        let mut prev = first.clone();
         let mut state = TrayMenu::new(&first);
         let menu_id = state.menu.id().0.clone();
         let slot_ids: Vec<_> = state
@@ -514,7 +614,9 @@ mod tests {
                 }]
             };
             let selected = devices.last().unwrap().id.clone();
-            state.publish(&snapshot(devices.clone(), Some(&selected)));
+            let next = snapshot(devices.clone(), Some(&selected));
+            state.publish(&prev, &next);
+            prev = next;
 
             assert_eq!(state.menu.id().0, menu_id);
             assert_eq!(state.menu.items().len(), item_count);
@@ -529,12 +631,12 @@ mod tests {
             );
             let clicked_slot = format!("{ENDPOINT_MENU_PREFIX}{}", devices.len() - 1);
             assert_eq!(
-                action_for_id_with_slots(&clicked_slot, &state.slot_actions),
+                state.action_for_id(&clicked_slot),
                 Some(TrayAction::SelectMicrophone(Some(selected))),
             );
             if devices.len() == 1 {
                 assert_eq!(
-                    action_for_id_with_slots("hushmic.endpoint.1", &state.slot_actions),
+                    state.action_for_id("hushmic.endpoint.1"),
                     None,
                     "a now-unused slot must not dispatch an old microphone",
                 );
@@ -554,42 +656,37 @@ mod tests {
             window_visible: true,
             attention: None,
         };
-        state.publish(&changed);
+        state.publish(&prev, &changed);
         assert_eq!(
             state.microphone_slots[0].item.text(),
-            "Unavailable microphone"
+            "Input A 2581 (unavailable)"
         );
+        assert!(!state.microphone_slots[0].item.is_enabled());
         assert_eq!(state.microphone_slots[1].item.text(), "✓ Renamed B");
         assert!(state.microphone_slots[1].item.is_enabled());
         assert!(state.visible_item.is_enabled());
         assert!(state
             .choices
             .iter()
-            .any(|(item, _)| item.text() == "✓ Pass through"));
+            .any(|choice| choice.item.text() == "✓ Pass through"));
         assert!(state
             .choices
             .iter()
-            .any(|(item, _)| item.text() == "✓ Quality"));
+            .any(|choice| choice.item.text() == "✓ Quality"));
         assert!(state
             .choices
             .iter()
-            .any(|(item, _)| item.text() == "✓ Gentle"));
+            .any(|choice| choice.item.text() == "✓ Gentle"));
         assert_eq!(
-            action_for_id_with_slots("hushmic.endpoint.1", &state.slot_actions),
+            state.action_for_id("hushmic.endpoint.1"),
             Some(TrayAction::SelectMicrophone(Some("mic-b".into()))),
         );
         assert_eq!(
-            action_for_id_with_slots("hushmic.endpoint.0", &state.slot_actions),
+            state.action_for_id("hushmic.endpoint.0"),
             None,
             "a removed device remains inactive even when another device is selected",
         );
-        assert_eq!(
-            action_for_id_with_slots("hushmic.show", &state.slot_actions),
-            Some(TrayAction::Show),
-        );
-        assert_eq!(
-            action_for_id_with_slots("hushmic.quit", &state.slot_actions),
-            Some(TrayAction::Quit),
-        );
+        assert_eq!(state.action_for_id("hushmic.show"), Some(TrayAction::Show));
+        assert_eq!(state.action_for_id("hushmic.quit"), Some(TrayAction::Quit));
     }
 }

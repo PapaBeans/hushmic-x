@@ -281,3 +281,43 @@ fn a_second_start_is_already_running_exit_3_or_0_under_systemd() {
     drop(held);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[cfg(windows)]
+#[test]
+fn windows_help_and_unavailable_control_commands_match_platform_behavior() {
+    let help = bin().arg("--help").output().unwrap();
+    assert_eq!(help.status.code(), Some(0));
+    let s = String::from_utf8(help.stdout).unwrap();
+    let (_, after_unavail) = s
+        .split_once("control commands currently unavailable on Windows:")
+        .expect("Windows help lists unavailable control commands");
+    let (unavail_section, after_recordings) = after_unavail
+        .split_once("recordings:")
+        .expect("Windows help includes recordings section");
+    let (_, settings_section) = after_recordings
+        .split_once("settings:")
+        .expect("Windows help includes settings section");
+    if cfg!(feature = "speakers") {
+        assert!(
+            unavail_section.contains("hushmic speakers [on|off]"),
+            "speakers control should be listed as unavailable on Windows:\n{unavail_section}"
+        );
+        assert!(
+            !settings_section.contains("hushmic speakers [on|off]"),
+            "speakers control should not be listed under settings:\n{settings_section}"
+        );
+        assert!(
+            settings_section.contains("hushmic devices outputs [--json]"),
+            "devices outputs should remain under settings:\n{settings_section}"
+        );
+    }
+
+    let mode = bin().args(["mode", "mute"]).output().unwrap();
+    assert!(matches!(mode.status.code(), Some(1 | 2)));
+    assert!(mode.stdout.is_empty());
+    let err = String::from_utf8(mode.stderr).unwrap();
+    assert!(
+        err.contains("control is unavailable on Windows"),
+        "unexpected error for unavailable control command: {err}"
+    );
+}

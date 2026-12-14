@@ -6,13 +6,14 @@ use std::thread::{self, JoinHandle};
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
-    CloseHandle, GetLastError, SetLastError, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, HANDLE,
-    WAIT_OBJECT_0, WIN32_ERROR,
+    CloseHandle, GetLastError, SetLastError, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS,
+    ERROR_FILE_NOT_FOUND, HANDLE, WAIT_OBJECT_0, WIN32_ERROR,
 };
 use windows::Win32::System::Threading::{
     CreateEventW, CreateMutexW, OpenMutexW, SetEvent, WaitForSingleObject, INFINITE,
     SYNCHRONIZATION_SYNCHRONIZE,
 };
+use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, ASFW_ANY};
 
 const DEFAULT_MUTEX_NAME: &str = "Local\\HushMic.SingleInstance.v1";
 const DEFAULT_SHOW_EVENT: &str = "Local\\HushMic.SingleInstance.v1.Show";
@@ -74,6 +75,9 @@ impl Instance {
             Err(error) => {
                 if error.code() == ERROR_FILE_NOT_FOUND.to_hresult() {
                     Ok(false)
+                } else if error.code() == ERROR_ACCESS_DENIED.to_hresult() {
+                    // An elevated instance owns the session mutex; it exists and is running.
+                    Ok(true)
                 } else {
                     Err(format!(
                         "checking the HushMic instance mutex failed: {error}"
@@ -135,6 +139,10 @@ impl Instance {
 
         if already_exists {
             let handles = Handles { mutex, show, setup };
+            // Allow the background process to raise its newly created window.
+            unsafe {
+                let _ = AllowSetForegroundWindow(ASFW_ANY);
+            }
             if open_setup {
                 unsafe { SetEvent(handles.setup) }.map_err(|error| {
                     format!("opening setup in the running HushMic window failed: {error}")

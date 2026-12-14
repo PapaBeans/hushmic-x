@@ -2,11 +2,9 @@
 
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
-use windows::Win32::UI::WindowsAndMessaging::{
-    PostMessageW, SetForegroundWindow, ShowWindow, SW_HIDE, SW_RESTORE, WM_NULL,
-};
+use windows::Win32::UI::WindowsAndMessaging::{SetForegroundWindow, ShowWindow, SW_RESTORE};
 
 /// Stable Windows AppUserModelID used for taskbar grouping and toast attribution.
 pub const APP_USER_MODEL_ID: &str = "org.hushmic.HushMic";
@@ -50,20 +48,6 @@ impl DesktopWindow {
         unsafe {
             let _ = ShowWindow(hwnd, SW_RESTORE);
             let _ = SetForegroundWindow(hwnd);
-        }
-    }
-
-    /// Hide the window (used when minimizing cleanly to the system tray).
-    pub fn hide(self) {
-        unsafe {
-            let _ = ShowWindow(self.as_hwnd(), SW_HIDE);
-        }
-    }
-
-    /// Post a harmless `WM_NULL` message so a blocked UI event loop wakes up.
-    pub fn wake(self) {
-        unsafe {
-            let _ = PostMessageW(Some(self.as_hwnd()), WM_NULL, WPARAM(0), LPARAM(0));
         }
     }
 }
