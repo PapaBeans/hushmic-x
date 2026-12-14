@@ -1,5 +1,9 @@
 # Windows opt-in cable packaging
 
+Use `Build.ps1` for releases. It remaps local source and dependency paths in
+Rust diagnostics before packaging. The installer build rejects Windows user
+profile paths in the application binary, including when using `-SkipRustBuild`.
+
 This directory packages the Windows Live window and audio CLI as a preview installer. The
 build downloads official Pack 46 and pinned inference assets, or accepts local
 copies for an offline rebuild. Pack 46 is pinned by SHA-256

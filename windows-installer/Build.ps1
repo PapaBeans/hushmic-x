@@ -30,11 +30,29 @@ if (-not $SkipRustBuild) {
     if (Test-Path -LiteralPath $localToolchain -PathType Leaf) {
         . $localToolchain
     }
+    # Rust embeds absolute dependency paths in panic messages even after stripping.
+    # Keep the repository's static CRT default unless the caller supplies flags.
+    $savedFlags = $env:CARGO_ENCODED_RUSTFLAGS
+    $flags = if ($savedFlags) {
+        $savedFlags -split [char]31
+    } elseif ($env:RUSTFLAGS) {
+        $env:RUSTFLAGS.Trim() -split '\s+'
+    } else {
+        '-C', 'target-feature=+crt-static'
+    }
+    $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME '.cargo' }
+    $rustupHome = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { Join-Path $HOME '.rustup' }
     Push-Location $repoRoot
     try {
+        $env:CARGO_ENCODED_RUSTFLAGS = (@($flags) + @(
+            "--remap-path-prefix=$repoRoot=/hushmic"
+            "--remap-path-prefix=$cargoHome=/cargo"
+            "--remap-path-prefix=$rustupHome=/rustup"
+        )) -join [char]31
         & cargo build --locked --release --target x86_64-pc-windows-msvc -p hushmic --features speakers
         if ($LASTEXITCODE -ne 0) { throw "Cargo build failed with exit code $LASTEXITCODE" }
     } finally {
+        $env:CARGO_ENCODED_RUSTFLAGS = $savedFlags
         Pop-Location
     }
 }
@@ -43,6 +61,15 @@ $guiExe = Join-Path $repoRoot 'target\x86_64-pc-windows-msvc\release\hushmic.exe
 if (-not (Test-Path -LiteralPath $guiExe -PathType Leaf)) {
     throw "Release executable not found: $guiExe"
 }
+
+# Also check externally built executables supplied through -SkipRustBuild.
+# Stripping NUL bytes makes ASCII paths in UTF-16 resources visible too.
+$image = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($guiExe)).Replace("`0", '')
+if ($image -match '(?i)[a-z]:[\\/]Users[\\/]' -or
+    $image.IndexOf($repoRoot, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+    throw 'Release executable contains local build paths. Rebuild with path remapping before packaging.'
+}
+$image = $null
 
 $stageArgs = @{}
 if ($Archive) {

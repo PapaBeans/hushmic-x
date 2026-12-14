@@ -1,5 +1,5 @@
 #define AppName "HushMic"
-#define AppVersion "1.0.0"
+#define AppVersion "1.0.0-beta.2"
 #define DesktopExe "hushmic.exe"
 #define VendorZip "VBCABLE_Driver_Pack46.zip"
 
