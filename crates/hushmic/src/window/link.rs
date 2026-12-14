@@ -59,6 +59,7 @@ impl Feed {
 
 type Wake = Arc<dyn Fn() + Send + Sync>;
 
+#[cfg_attr(windows, derive(Clone))]
 enum Sink {
     Daemon(mpsc::Sender<Action>),
     Mock(Arc<Mutex<AppState>>, Wake),
@@ -72,6 +73,7 @@ struct Log {
     refused: Vec<(Action, String)>,
 }
 
+#[cfg_attr(windows, derive(Clone))]
 pub struct Link {
     feed: Feed,
     sink: Sink,

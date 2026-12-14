@@ -43,7 +43,20 @@ fn headless_and_tray_together_is_a_usage_error() {
 /// answers on stdout, `{"running":false}`, exit 2; the hint on stderr
 /// names the unit's start too.
 #[test]
-fn status_json_says_not_running_on_stdout() {
+fn status_json_reports_running_state_on_stdout() {
+    // Windows uses a session mutex, independent of XDG_RUNTIME_DIR. Leave
+    // an already running desktop instance alone and verify its live answer.
+    #[cfg(windows)]
+    if hushmic::platform::desktop::Instance::is_running().unwrap() {
+        let out = bin().args(["status", "--json"]).output().unwrap();
+        assert_eq!(out.status.code(), Some(0));
+        assert_eq!(out.stdout, b"{\"running\":true}\n");
+        assert!(out.stderr.is_empty());
+        let text = bin().arg("status").output().unwrap();
+        assert_eq!(text.status.code(), Some(0));
+        assert!(String::from_utf8_lossy(&text.stdout).contains("hushmic is running"));
+        return;
+    }
     let dir = std::env::temp_dir().join(format!("hushmic-norun-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     for (args, stdout) in [
