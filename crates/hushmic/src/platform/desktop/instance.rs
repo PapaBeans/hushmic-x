@@ -6,14 +6,14 @@ use std::thread::{self, JoinHandle};
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
-    CloseHandle, GetLastError, SetLastError, ERROR_ALREADY_EXISTS, HANDLE, WAIT_OBJECT_0,
-    WIN32_ERROR,
+    CloseHandle, GetLastError, SetLastError, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS,
+    ERROR_FILE_NOT_FOUND, HANDLE, WAIT_OBJECT_0, WIN32_ERROR,
 };
 use windows::Win32::System::Threading::{
-    CreateEventW, CreateMutexW, SetEvent, WaitForSingleObject, INFINITE,
+    CreateEventW, CreateMutexW, OpenMutexW, SetEvent, WaitForSingleObject, INFINITE,
+    SYNCHRONIZATION_SYNCHRONIZE,
 };
-
-use super::desktop_window::DesktopWindow;
+use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, ASFW_ANY};
 
 const DEFAULT_MUTEX_NAME: &str = "Local\\HushMic.SingleInstance.v1";
 const DEFAULT_SHOW_EVENT: &str = "Local\\HushMic.SingleInstance.v1.Show";
@@ -50,6 +50,43 @@ pub struct Instance {
 }
 
 impl Instance {
+    /// Check whether the desktop process has the instance mutex open.
+    /// This only opens the existing object for synchronization and never signals it.
+    pub fn is_running() -> Result<bool, String> {
+        Self::is_running_named(DEFAULT_MUTEX_NAME)
+    }
+
+    /// Named variant used by isolated liveness tests.
+    fn is_running_named(mutex_name: &str) -> Result<bool, String> {
+        let mutex_wide = wide(mutex_name);
+        match unsafe {
+            OpenMutexW(
+                SYNCHRONIZATION_SYNCHRONIZE,
+                false,
+                PCWSTR(mutex_wide.as_ptr()),
+            )
+        } {
+            Ok(mutex) => {
+                unsafe {
+                    let _ = CloseHandle(mutex);
+                }
+                Ok(true)
+            }
+            Err(error) => {
+                if error.code() == ERROR_FILE_NOT_FOUND.to_hresult() {
+                    Ok(false)
+                } else if error.code() == ERROR_ACCESS_DENIED.to_hresult() {
+                    // An elevated instance owns the session mutex; it exists and is running.
+                    Ok(true)
+                } else {
+                    Err(format!(
+                        "checking the HushMic instance mutex failed: {error}"
+                    ))
+                }
+            }
+        }
+    }
+
     /// Acquire the default single-instance mutex, or wake the running instance.
     pub fn acquire(open_setup: bool) -> Result<Option<Self>, String> {
         Self::acquire_named(
@@ -93,13 +130,19 @@ impl Instance {
                     let _ = CloseHandle(show);
                     let _ = CloseHandle(setup);
                 }
-                return Err(format!("creating the HushMic instance mutex failed: {error}"));
+                return Err(format!(
+                    "creating the HushMic instance mutex failed: {error}"
+                ));
             }
         };
         let already_exists = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
 
         if already_exists {
             let handles = Handles { mutex, show, setup };
+            // Allow the background process to raise its newly created window.
+            unsafe {
+                let _ = AllowSetForegroundWindow(ASFW_ANY);
+            }
             if open_setup {
                 unsafe { SetEvent(handles.setup) }.map_err(|error| {
                     format!("opening setup in the running HushMic window failed: {error}")
@@ -120,11 +163,7 @@ impl Instance {
     }
 
     /// Spawn a background listener that restores/wakes the UI on second launch.
-    pub fn start_listener(
-        &mut self,
-        ctx: eframe::egui::Context,
-        window: Option<DesktopWindow>,
-    ) -> Result<(), String> {
+    pub fn start_listener(&mut self, wake: impl Fn() + Send + 'static) -> Result<(), String> {
         if self.listener.is_some() {
             return Ok(());
         }
@@ -145,11 +184,7 @@ impl Instance {
                         setup_pending.store(true, Ordering::Release);
                     }
                     pending.store(true, Ordering::Release);
-                    if let Some(window) = window {
-                        window.restore();
-                        window.wake();
-                    }
-                    ctx.request_repaint_of(eframe::egui::ViewportId::ROOT);
+                    wake();
                 })
                 .map_err(|error| format!("starting the HushMic show listener failed: {error}"))?,
         );
@@ -189,6 +224,25 @@ mod tests {
     use std::time::{Duration, Instant};
 
     #[test]
+    fn liveness_check_is_read_only_and_tracks_instance_mutex() {
+        let base = format!("Local\\HushMic.LivenessTest.{}", std::process::id());
+        let show = format!("{base}.Show");
+        let setup = format!("{base}.Setup");
+        assert!(!Instance::is_running_named(&base).unwrap());
+
+        let mut primary = Instance::acquire_named(false, &base, &show, &setup)
+            .unwrap()
+            .unwrap();
+        primary.start_listener(|| {}).unwrap();
+        assert!(Instance::is_running_named(&base).unwrap());
+        assert!(!primary.take_show(), "liveness check signaled the UI");
+        assert!(!primary.take_setup(), "liveness check signaled setup");
+
+        drop(primary);
+        assert!(!Instance::is_running_named(&base).unwrap());
+    }
+
+    #[test]
     fn second_launch_can_reopen_setup_in_the_running_window() {
         let base = format!("Local\\HushMic.InstanceTest.{}", std::process::id());
         let show = format!("{base}.Show");
@@ -196,9 +250,7 @@ mod tests {
         let mut primary = Instance::acquire_named(false, &base, &show, &setup)
             .unwrap()
             .unwrap();
-        primary
-            .start_listener(eframe::egui::Context::default(), None)
-            .unwrap();
+        primary.start_listener(|| {}).unwrap();
         assert!(Instance::acquire_named(true, &base, &show, &setup)
             .unwrap()
             .is_none());

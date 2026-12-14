@@ -21,8 +21,9 @@ use super::{
     dsp::{self, DspControls, ModelTier},
     latency_trace::LatencyTrace,
     shm_bridge,
-    telemetry::{SampleTap, LIVE_HISTORY_SAMPLES},
+    telemetry::LiveTap,
     wasapi_render, AudioFrame, RouteError, DEFAULT_LEAD_SAMPLES,
+    wasapi_id::device_id,
 };
 
 /// Output sink target for a live Windows denoiser pipeline.
@@ -96,7 +97,7 @@ pub struct LiveEngine {
     permission_denied: Arc<AtomicBool>,
     controls: Arc<DspControls>,
     output_gain: Arc<OutputGain>,
-    tap: SampleTap,
+    tap: LiveTap,
     capture_thread: Option<JoinHandle<()>>,
     dsp_thread: Option<JoinHandle<()>>,
     render_thread: Option<JoinHandle<()>>,
@@ -105,8 +106,7 @@ pub struct LiveEngine {
 impl LiveEngine {
     pub fn start(cfg: LiveConfig) -> Result<Self, RouteError> {
         let input_dev = find_capture_device(&cfg.input_id).map_err(RouteError::message)?;
-        let in_id = input_dev
-            .id()
+        let in_id = device_id(&input_dev)
             .map_err(|e| RouteError::message(format!("reading capture ID: {e}")))?;
         validate_source(&EndpointRecord {
             id: in_id.to_string(),
@@ -137,12 +137,10 @@ impl LiveEngine {
                 }
                 let cap_dev = find_capture_device(capture_id).map_err(RouteError::message)?;
                 let ren_dev = find_render_device(render_id).map_err(RouteError::message)?;
-                let cap_native = cap_dev
-                    .id()
+                let cap_native = device_id(&cap_dev)
                     .map_err(|e| RouteError::message(format!("reading cable capture ID: {e}")))?
                     .1;
-                let ren_native = ren_dev
-                    .id()
+                let ren_native = device_id(&ren_dev)
                     .map_err(|e| RouteError::message(format!("reading cable render ID: {e}")))?
                     .1;
                 let rec_cap = EndpointRecord {
@@ -187,7 +185,8 @@ impl LiveEngine {
         let capacity = (48_000usize / 4).max(4096);
         let (cap_prod, cap_cons) = HeapRb::<AudioFrame>::new(capacity).split();
         let (dsp_prod, dsp_cons) = HeapRb::<AudioFrame>::new(capacity).split();
-        let (tap_writer, tap) = SampleTap::new(LIVE_HISTORY_SAMPLES);
+        let tap = LiveTap::default();
+        let tap_writer = tap.clone();
 
         crate::meter::reset_live_meter();
 
@@ -335,7 +334,7 @@ impl LiveEngine {
         }
     }
 
-    pub fn sample_tap(&self) -> &SampleTap {
+    pub fn sample_tap(&self) -> &LiveTap {
         &self.tap
     }
 

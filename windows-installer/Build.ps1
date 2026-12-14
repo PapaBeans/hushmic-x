@@ -25,24 +25,60 @@ if (-not $Iscc -or -not (Test-Path -LiteralPath $Iscc -PathType Leaf)) {
 }
 $compiler = (Resolve-Path -LiteralPath $Iscc).Path
 
+$targetDir = Join-Path $repoRoot 'target'
+$cargoHome = $null
+$rustupHome = $null
+
 if (-not $SkipRustBuild) {
     $localToolchain = Join-Path $repoRoot '.windows-port-local\Enter-Toolchain.ps1'
     if (Test-Path -LiteralPath $localToolchain -PathType Leaf) {
         . $localToolchain
     }
+    # Rust embeds absolute dependency paths in panic messages even after stripping.
+    # Keep the repository's static CRT default unless the caller supplies flags.
+    $savedFlags = $env:CARGO_ENCODED_RUSTFLAGS
+    $flags = if ($savedFlags) {
+        $savedFlags -split [char]31
+    } elseif (-not [string]::IsNullOrWhiteSpace($env:RUSTFLAGS)) {
+        $env:RUSTFLAGS.Trim() -split '\s+' | Where-Object { $_ }
+    } elseif (-not [string]::IsNullOrWhiteSpace($env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS)) {
+        $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS.Trim() -split '\s+' | Where-Object { $_ }
+    } else {
+        '-C', 'target-feature=+crt-static'
+    }
+    $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME '.cargo' }
+    $rustupHome = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { Join-Path $HOME '.rustup' }
     Push-Location $repoRoot
     try {
-        & cargo build --locked --release --target x86_64-pc-windows-msvc -p hushmic --features speakers
+        $env:CARGO_ENCODED_RUSTFLAGS = (@($flags) + @(
+            "--remap-path-prefix=$repoRoot=/hushmic"
+            "--remap-path-prefix=$cargoHome=/cargo"
+            "--remap-path-prefix=$rustupHome=/rustup"
+        )) -join [char]31
+        & cargo build --locked --release --target x86_64-pc-windows-msvc --target-dir $targetDir -p hushmic --features speakers
         if ($LASTEXITCODE -ne 0) { throw "Cargo build failed with exit code $LASTEXITCODE" }
     } finally {
+        $env:CARGO_ENCODED_RUSTFLAGS = $savedFlags
         Pop-Location
     }
 }
 
-$guiExe = Join-Path $repoRoot 'target\x86_64-pc-windows-msvc\release\hushmic.exe'
+$guiExe = Join-Path $targetDir 'x86_64-pc-windows-msvc\release\hushmic.exe'
 if (-not (Test-Path -LiteralPath $guiExe -PathType Leaf)) {
     throw "Release executable not found: $guiExe"
 }
+
+# Also check externally built executables supplied through -SkipRustBuild.
+# Stripping NUL bytes makes ASCII paths in UTF-16 resources visible too.
+$image = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($guiExe)).Replace("`0", '')
+$forbiddenRoots = @($repoRoot, $env:USERPROFILE, $env:CARGO_HOME, $env:RUSTUP_HOME, $cargoHome, $rustupHome) |
+    Where-Object { -not [string]::IsNullOrWhiteSpace($_) } |
+    Sort-Object -Unique
+if ($image -match '(?i)[a-z]:[\\/]Users[\\/]' -or
+    ($forbiddenRoots | Where-Object { $image.IndexOf($_, [StringComparison]::OrdinalIgnoreCase) -ge 0 })) {
+    throw 'Release executable contains local build paths. Rebuild with path remapping before packaging.'
+}
+$image = $null
 
 $stageArgs = @{}
 if ($Archive) {

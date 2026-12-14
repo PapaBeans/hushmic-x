@@ -75,6 +75,19 @@ pub fn tray_icon_rgba(name: &str) -> Vec<(u32, u32, Vec<u8>)> {
     sources.iter().filter_map(|b| decode_rgba(b)).collect()
 }
 
+/// Decode only the 48 px tray status glyph when the host only uses one bitmap.
+pub fn tray_icon_rgba_largest(name: &str) -> Option<(u32, u32, Vec<u8>)> {
+    let bytes = match name {
+        "hushmic-tray" => tray_png!("48x48", "hushmic-tray"),
+        "hushmic-tray-off" => tray_png!("48x48", "hushmic-tray-off"),
+        "hushmic-tray-bypass" => tray_png!("48x48", "hushmic-tray-bypass"),
+        "hushmic-tray-mute" => tray_png!("48x48", "hushmic-tray-mute"),
+        "hushmic-tray-error" => tray_png!("48x48", "hushmic-tray-error"),
+        _ => return None,
+    };
+    decode_rgba(bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

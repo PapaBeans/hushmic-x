@@ -1,12 +1,131 @@
-//! Bounded, lock-free sample history shared by the DSP worker and UI (MicCheck tap).
+//! Live filtering runs independently of the optional Mic Check recording.
+
+use hushmic_denoiser::{HOP, LATENCY_SAMPLES};
 
 use std::sync::{
-    atomic::{AtomicU64, Ordering},
+    atomic::{fence, AtomicBool, AtomicU64, Ordering},
     Arc, Mutex, OnceLock,
 };
 
-pub const LIVE_HISTORY_SAMPLES: usize = 48_000 * 10;
+// The UI owns the ten-second rolling take. This ring bridges its 25 ms
+// polling interval and occasional scheduling delays while the page is open.
+const TRANSFER_SAMPLES: usize = 48_000 * 2;
 const SNAPSHOT_ATTEMPTS: usize = 2;
+
+#[derive(Default)]
+struct LiveTapInner {
+    active: AtomicBool,
+    slot: Mutex<Option<Recording>>,
+}
+
+/// One per engine. No audio storage is attached until a visible page listens.
+#[derive(Clone, Default)]
+pub struct LiveTap(Arc<LiveTapInner>);
+
+struct Recording {
+    writer: SampleTapWriter,
+    delay: Box<[f32]>,
+    position: usize,
+    skip: usize,
+}
+
+pub(crate) struct Subscription {
+    source: LiveTap,
+    pub(crate) samples: SampleTap,
+}
+
+impl LiveTap {
+    #[cfg(test)]
+    pub(crate) fn recording(&self) -> bool {
+        self.0.slot.lock().unwrap().is_some()
+    }
+
+    pub(crate) fn subscribe(&self) -> Subscription {
+        let (writer, samples) = SampleTap::new(TRANSFER_SAMPLES);
+        let recording = Recording {
+            writer,
+            delay: vec![0.0; LATENCY_SAMPLES].into_boxed_slice(),
+            position: 0,
+            // Discard the in-flight hop and output from before the page opened.
+            skip: LATENCY_SAMPLES + HOP,
+        };
+        let previous = {
+            let mut slot = self.0.slot.lock().unwrap_or_else(|e| e.into_inner());
+            self.0.active.store(true, Ordering::Release);
+            slot.replace(recording)
+        };
+        drop(previous);
+        Subscription {
+            source: self.clone(),
+            samples,
+        }
+    }
+
+    pub(crate) fn reset(&self, generation: u64) {
+        if !self.0.active.load(Ordering::Relaxed) {
+            return;
+        }
+        if let Ok(mut slot) = self.0.slot.try_lock() {
+            if let Some(rec) = slot.as_mut() {
+                rec.writer.reset(generation);
+                rec.delay.fill(0.0);
+                rec.position = 0;
+                rec.skip = LATENCY_SAMPLES;
+            }
+        }
+    }
+
+    /// Never block or allocate on the DSP thread. Only subscription changes
+    /// take this lock; reading the sample ring does not.
+    pub(crate) fn push_hop(&self, raw: &[f32; HOP], clean: &[f32; HOP]) {
+        if !self.0.active.load(Ordering::Relaxed) {
+            return;
+        }
+        let Ok(mut slot) = self.0.slot.try_lock() else {
+            return;
+        };
+        let Some(rec) = slot.as_mut() else { return };
+        for (&input, &output) in raw.iter().zip(clean) {
+            let aligned = std::mem::replace(&mut rec.delay[rec.position], input);
+            rec.position = (rec.position + 1) % LATENCY_SAMPLES;
+            if rec.skip > 0 {
+                rec.skip -= 1;
+            } else {
+                rec.writer.push_pair(aligned, output);
+            }
+        }
+    }
+}
+
+impl Subscription {
+    pub(crate) fn belongs_to(&self, source: &LiveTap) -> bool {
+        Arc::ptr_eq(&self.source.0, &source.0)
+    }
+}
+
+impl Drop for Subscription {
+    fn drop(&mut self) {
+        let removed = {
+            let mut slot = self
+                .source
+                .0
+                .slot
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            // A newly opened page may already have replaced this subscription.
+            if slot
+                .as_ref()
+                .is_some_and(|rec| Arc::ptr_eq(&rec.writer.shared, &self.samples.0))
+            {
+                self.source.0.active.store(false, Ordering::Release);
+                slot.take()
+            } else {
+                None
+            }
+        };
+        drop(removed);
+    }
+}
 
 struct Shared {
     pairs: Box<[AtomicU64]>,
@@ -54,13 +173,6 @@ impl SampleTap {
         )
     }
 
-    pub fn writer(&self) -> SampleTapWriter {
-        SampleTapWriter {
-            shared: self.0.clone(),
-            next_sample: self.0.next_sample.load(Ordering::Acquire),
-        }
-    }
-
     pub fn snapshot(&self) -> SampleSnapshot {
         self.snapshot_since(0)
     }
@@ -86,6 +198,7 @@ impl SampleTap {
                     break;
                 }
                 let pair = shared.pairs[slot].load(Ordering::Relaxed);
+                fence(Ordering::Acquire);
                 if shared.sequence[slot].load(Ordering::Acquire) != sample {
                     valid = false;
                     break;
@@ -139,20 +252,49 @@ impl SampleTapWriter {
     }
 }
 
-fn live_tap_slot() -> &'static Mutex<Option<SampleTap>> {
-    static SLOT: OnceLock<Mutex<Option<SampleTap>>> = OnceLock::new();
+fn live_tap_slot() -> &'static Mutex<Option<LiveTap>> {
+    static SLOT: OnceLock<Mutex<Option<LiveTap>>> = OnceLock::new();
     SLOT.get_or_init(|| Mutex::new(None))
 }
 
-/// Register (or clear) the active process-wide live [`SampleTap`] for MicCheck.
-pub fn set_live_tap(tap: Option<SampleTap>) {
+/// Register (or clear) the active process-wide live source for MicCheck.
+pub fn set_live_tap(tap: Option<LiveTap>) {
     *live_tap_slot().lock().unwrap_or_else(|e| e.into_inner()) = tap;
 }
 
-/// Return the currently registered live [`SampleTap`], if the live engine is running.
-pub fn live_tap() -> Option<SampleTap> {
+/// Return the current source, if the live engine is running.
+pub fn live_tap() -> Option<LiveTap> {
     live_tap_slot()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recording_is_scoped_to_its_page_and_excludes_old_audio() {
+        let tap = LiveTap::default();
+        for _ in 0..1000 {
+            tap.push_hop(&[0.9; HOP], &[0.8; HOP]);
+        }
+        assert!(!tap.recording());
+        let old = tap.subscribe();
+        assert!(old.samples.snapshot().raw.is_empty());
+        let new = tap.subscribe();
+        drop(old);
+        assert!(tap.recording());
+        for _ in 0..=LATENCY_SAMPLES / HOP {
+            tap.push_hop(&[0.25; HOP], &[0.8; HOP]);
+        }
+        tap.push_hop(&[0.5; HOP], &[0.125; HOP]);
+        let captured = new.samples.snapshot();
+        assert_eq!(captured.raw, vec![0.25; HOP]);
+        assert_eq!(captured.clean, vec![0.125; HOP]);
+        drop(new);
+        assert!(!tap.recording());
+        assert!(tap.subscribe().samples.snapshot().raw.is_empty());
+    }
 }

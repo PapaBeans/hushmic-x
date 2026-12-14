@@ -1,16 +1,26 @@
 //! Windows CLI and GUI entrypoint (`main()`), sharing `hushmic` UI, config,
 //! CLI help, and pure-Rust file cleaning with the Linux build.
 
+use std::cell::{Cell, RefCell};
 use std::io::Write;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::WindowsAndMessaging::{
+    DispatchMessageW, GetMessageW, PeekMessageW, PostMessageW, PostThreadMessageW,
+    TranslateMessage, MSG, PM_NOREMOVE, WM_NULL,
+};
 
 use eframe::egui;
 use hushmic::appstate::{Action, AppState, Page, TrayHost};
 use hushmic::config::Config;
 use hushmic::config_cli;
-use hushmic::platform::desktop::{DesktopWindow, Instance, Tray, TrayAction, TrayMic, TraySnapshot};
+use hushmic::platform::desktop::{
+    DesktopWindow, Instance, Tray, TrayAction, TrayMic, TraySnapshot,
+};
 use hushmic::platform::runtime::{RuntimeOptions, WindowsRuntime};
 use hushmic::platform::{self, audio::devices};
 use hushmic::window::{self, Link, WinHost};
@@ -191,16 +201,8 @@ pub fn main() {
         files_cache_dir: None,
     };
     let initial_state = WindowsRuntime::initial_state(&cfg, &ui, &rt_opts);
-    let ctx_cell: Arc<OnceLock<egui::Context>> = Arc::new(OnceLock::new());
-    let wake = {
-        let cell = ctx_cell.clone();
-        move || {
-            if let Some(ctx) = cell.get() {
-                ctx.request_repaint_after(Duration::from_millis(1));
-            }
-        }
-    };
-    let (link, backend) = Link::in_process(initial_state.clone(), wake);
+    let wake = DesktopWake::new();
+    let (link, backend) = Link::in_process(initial_state, wake.callback());
     let mut rt_handle = match WindowsRuntime::start(cfg, ui, backend, rt_opts) {
         Ok(h) => h,
         Err(e) => {
@@ -209,39 +211,18 @@ pub fn main() {
         }
     };
 
-    let win_opts = window::Options {
-        size: initial_state.ui.size,
-        page: if open_setup {
-            Some(Page::FirstRun)
-        } else {
-            None
-        },
-        ..Default::default()
-    };
-
-    let host = WindowsUiHost {
-        instance,
-        desktop_window: None,
-        tray: None,
-        enable_tray,
-        window_visible: !tray_mode && !headless,
-        quit_flag: rt_handle.quit_signal(),
-        applied_initial_visibility: false,
-    };
-
     window::set_panic_exits();
-    let asked = if open_setup {
-        Some(Page::FirstRun)
-    } else {
-        None
-    };
-    let result = window::run_with_link(
-        win_opts,
+    let result = run_desktop(
+        instance,
         link,
-        asked,
-        ctx_cell,
-        Some(Box::new(host)),
-        hushmic::pages::layer,
+        wake,
+        rt_handle.quit_signal(),
+        DesktopOptions {
+            enable_tray,
+            headless,
+            tray_mode,
+            open_setup,
+        },
     );
     rt_handle.shutdown();
 
@@ -253,99 +234,121 @@ pub fn main() {
     let _ = enable_once;
 }
 
-struct WindowsUiHost {
-    instance: Instance,
-    desktop_window: Option<DesktopWindow>,
-    tray: Option<Tray>,
-    enable_tray: bool,
-    window_visible: bool,
-    quit_flag: Arc<AtomicBool>,
-    applied_initial_visibility: bool,
+// The audio runtime outlives each eframe window. Never retain a previous
+// window's repaint callback or HWND after the window is closed.
+#[derive(Clone)]
+struct DesktopWake {
+    thread: u32,
+    hwnd: Arc<AtomicIsize>,
+    context: Arc<Mutex<Option<egui::Context>>>,
 }
 
-impl WinHost for WindowsUiHost {
-    fn on_init(&mut self, cc: &eframe::CreationContext<'_>, link: &Link) {
-        let win = DesktopWindow::from_creation_context(cc);
-        self.desktop_window = win;
-        if let Err(e) = self.instance.start_listener(cc.egui_ctx.clone(), win) {
-            eprintln!("[hushmic] single-instance wakeup listener error: {e}");
+impl DesktopWake {
+    fn new() -> Self {
+        // Create the thread message queue before any worker can post to it.
+        unsafe {
+            let _ = PeekMessageW(&mut MSG::default(), None, 0, 0, PM_NOREMOVE);
         }
-        if self.enable_tray {
-            let snap = link
-                .state()
-                .map(|s| tray_snapshot(&s, self.window_visible))
-                .unwrap_or_else(|| TraySnapshot {
-                    mode: hushmic::appstate::Mode::Off,
-                    model: hushmic::appstate::Model::Quality,
-                    strength: hushmic::appstate::Strength::Maximum,
-                    microphones: Vec::new(),
-                    selected_microphone: None,
-                    window_visible: self.window_visible,
-                    attention: None,
-                });
-            match Tray::spawn(snap, cc.egui_ctx.clone(), win) {
-                Ok(t) => self.tray = Some(t),
-                Err(e) => eprintln!("[hushmic] tray icon error: {e}"),
-            }
+        Self {
+            thread: unsafe { GetCurrentThreadId() },
+            hwnd: Arc::new(AtomicIsize::new(0)),
+            context: Default::default(),
         }
     }
 
-    fn on_update(&mut self, ctx: &egui::Context, link: &Link, state: Option<&AppState>) -> bool {
-        if self.quit_flag.load(Ordering::Acquire) {
-            return false;
-        }
-        if !self.applied_initial_visibility {
-            self.applied_initial_visibility = true;
-            if !self.window_visible {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+    fn set_hwnd(&self, hwnd: isize) {
+        self.hwnd.store(hwnd, Ordering::Release);
+    }
+
+    fn callback(&self) -> impl Fn() + Send + Sync + 'static {
+        let wake = self.clone();
+        move || {
+            let ctx = wake
+                .context
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(ctx) = ctx {
+                // Non-zero delay avoids egui's two-frame double-repaint behavior.
+                ctx.request_repaint_after(Duration::from_millis(1));
+            } else {
+                let hwnd = wake.hwnd.load(Ordering::Acquire);
+                unsafe {
+                    if hwnd != 0 {
+                        let _ = PostMessageW(
+                            Some(HWND(hwnd as *mut std::ffi::c_void)),
+                            WM_NULL,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    } else {
+                        let _ = PostThreadMessageW(wake.thread, WM_NULL, WPARAM(0), LPARAM(0));
+                    }
+                }
             }
         }
+    }
+}
 
+struct ClearWakeHwnd<'a>(&'a DesktopWake);
+
+impl Drop for ClearWakeHwnd<'_> {
+    fn drop(&mut self) {
+        self.0.set_hwnd(0);
+    }
+}
+
+struct Desktop {
+    instance: Instance,
+    tray: RefCell<Option<Tray>>,
+    quit: Arc<AtomicBool>,
+    wake: DesktopWake,
+    last_tray_sync: Cell<Option<(u64, bool)>>,
+}
+
+struct DesktopOptions {
+    enable_tray: bool,
+    headless: bool,
+    tray_mode: bool,
+    open_setup: bool,
+}
+
+#[derive(Default)]
+struct WindowRequest {
+    show: bool,
+    setup: bool,
+    hide: bool,
+    quit_clicked: bool,
+}
+
+impl Desktop {
+    fn events(&self, link: &Link, visible: bool, state: Option<&AppState>) -> WindowRequest {
+        let mut request = WindowRequest::default();
         if self.instance.take_show() {
-            self.window_visible = true;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-            if let Some(win) = self.desktop_window {
-                win.restore();
-            }
+            request.show = true;
+            request.setup = self.instance.take_setup();
         }
-        if self.instance.take_setup() {
-            link.send(Action::UiFirstRun(Some(1)));
-            link.send(Action::UiPage(Page::FirstRun));
-        }
-
-        if let Some(tray) = self.tray.as_mut() {
-            if let Some(s) = state {
-                tray.publish(&tray_snapshot(s, self.window_visible));
+        if let Some(tray) = self.tray.borrow_mut().as_mut() {
+            let key = (link.changes(), visible);
+            if self.last_tray_sync.get() != Some(key) {
+                if let Some(state) = state {
+                    tray.publish(&tray_snapshot(state, visible));
+                    self.last_tray_sync.set(Some(key));
+                } else if let Some(state) = link.state() {
+                    tray.publish(&tray_snapshot(&state, visible));
+                    self.last_tray_sync.set(Some(key));
+                }
             }
             while let Some(action) = tray.try_recv() {
                 match action {
-                    TrayAction::Show => {
-                        self.window_visible = true;
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                        if let Some(win) = self.desktop_window {
-                            win.restore();
-                        }
-                    }
-                    TrayAction::Hide => {
-                        self.window_visible = false;
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-                        if let Some(win) = self.desktop_window {
-                            win.hide();
-                        }
-                    }
+                    TrayAction::Show => request.show = true,
+                    TrayAction::Hide => request.hide = true,
                     TrayAction::Setup => {
-                        self.window_visible = true;
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                        if let Some(win) = self.desktop_window {
-                            win.restore();
-                        }
-                        link.send(Action::UiFirstRun(Some(1)));
-                        link.send(Action::UiPage(Page::FirstRun));
+                        request.setup = true;
+                        request.show = true;
                     }
                     TrayAction::Quit => {
+                        request.quit_clicked = true;
                         link.send(Action::FilesAskQuit);
                     }
                     TrayAction::SetMode(m) => link.send(Action::SetMode(m)),
@@ -355,8 +358,151 @@ impl WinHost for WindowsUiHost {
                 }
             }
         }
-        true
+        if request.setup {
+            link.send(Action::UiFirstRun(Some(1)));
+            link.send(Action::UiPage(Page::FirstRun));
+        }
+        request
     }
+}
+
+struct WindowsUiHost {
+    desktop: Rc<Desktop>,
+    window: Option<DesktopWindow>,
+}
+
+impl WinHost for WindowsUiHost {
+    fn on_init(&mut self, cc: &eframe::CreationContext<'_>, _link: &Link) {
+        self.window = DesktopWindow::from_creation_context(cc);
+        *self
+            .desktop
+            .wake
+            .context
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(cc.egui_ctx.clone());
+    }
+
+    fn on_update(&mut self, ctx: &egui::Context, link: &Link, state: Option<&AppState>) -> bool {
+        let request = self.desktop.events(link, true, state);
+        if request.show {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            if let Some(win) = self.window {
+                win.restore();
+            }
+        }
+        !request.hide && !self.desktop.quit.load(Ordering::Acquire)
+    }
+}
+
+fn run_desktop(
+    mut instance: Instance,
+    link: Link,
+    wake: DesktopWake,
+    quit: Arc<AtomicBool>,
+    options: DesktopOptions,
+) -> Result<(), String> {
+    let DesktopOptions {
+        enable_tray,
+        headless,
+        tray_mode,
+        open_setup,
+    } = options;
+    if !headless {
+        instance.start_listener(wake.callback())?;
+    }
+    let mut show = !headless && (!tray_mode || !enable_tray);
+    let mut asked = open_setup.then_some(Page::FirstRun);
+    let tray = if enable_tray {
+        let state = link.state().expect("in-process link has initial state");
+        match Tray::spawn(tray_snapshot(&state, show), wake.callback()) {
+            Ok(tray) => {
+                wake.set_hwnd(tray.hwnd());
+                Some(tray)
+            }
+            Err(e) => {
+                eprintln!("[hushmic] tray icon error: {e}");
+                show = true;
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let desktop = Rc::new(Desktop {
+        instance,
+        tray: RefCell::new(tray),
+        quit,
+        wake,
+        last_tray_sync: Cell::new(None),
+    });
+    let _clear_wake_hwnd = ClearWakeHwnd(&desktop.wake);
+    let mut prompted = false;
+    while !desktop.quit.load(Ordering::Acquire) {
+        if show {
+            let opts = window::Options {
+                size: link.state().and_then(|s| s.ui.size),
+                page: asked,
+                ..Default::default()
+            };
+            let host = WindowsUiHost {
+                desktop: desktop.clone(),
+                window: None,
+            };
+            let result = window::run_with_link(
+                opts,
+                link.clone(),
+                asked.take(),
+                Default::default(),
+                Some(Box::new(host)),
+                hushmic::pages::layer,
+            );
+            *desktop
+                .wake
+                .context
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+            if desktop.tray.borrow().is_none() && !headless {
+                return result;
+            }
+            if let Err(e) = result {
+                eprintln!("[hushmic] window failed: {e}");
+            }
+            link.send(Action::UiFocused(false));
+            link.send(Action::UiShows(None));
+            prompted = link.state().is_some_and(|s| s.files.ask_quit);
+            if prompted {
+                link.send(Action::FilesQuit(false));
+            }
+            show = false;
+            continue;
+        }
+
+        // In tray mode there is no OpenGL window, animation or repaint timer.
+        // Keep servicing the native tray menu and single-instance signals.
+        let request = desktop.events(&link, false, None);
+        if request.quit_clicked {
+            prompted = false;
+        }
+        let ask_quit = link.state().is_some_and(|s| s.files.ask_quit);
+        if (!headless && request.show) || (ask_quit && !prompted) {
+            show = true;
+            asked = request.setup.then_some(Page::FirstRun);
+            continue;
+        }
+        prompted = ask_quit;
+        let mut msg = MSG::default();
+        unsafe {
+            match GetMessageW(&mut msg, None, 0, 0).0 {
+                -1 => return Err(windows::core::Error::from_thread().to_string()),
+                0 => break,
+                _ => {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn tray_snapshot(s: &AppState, window_visible: bool) -> TraySnapshot {
@@ -421,11 +567,43 @@ fn cli_control_and_exit(args: &[String]) -> ! {
             .unwrap_or_else(|| format!("hushmic: invalid arguments for '{cmd}'"));
         emit_cli_and_exit(1, &msg);
     }
-    if words == ["status", "--json"] {
-        let _ = std::io::stdout().write_all(b"{\"running\":false}\n");
+    if cmd == "status" {
+        let json = words.len() == 2;
+        let (code, out) = cli_status(json);
+        if json && code != 1 {
+            let _ = writeln!(std::io::stdout(), "{out}");
+            if code == 2 {
+                eprintln!("hushmic is not running (start hushmic first)");
+            }
+            std::process::exit(code);
+        }
+        emit_cli_and_exit(code, &out);
     }
-    eprintln!("hushmic is not running (start hushmic first)");
-    std::process::exit(2);
+    match Instance::is_running() {
+        Ok(true) => emit_cli_and_exit(
+            1,
+            &format!(
+                "hushmic: '{cmd}' control is unavailable on Windows. Use the window or tray menu."
+            ),
+        ),
+        Ok(false) => emit_cli_and_exit(
+            2,
+            &format!(
+                "hushmic is not running ('{cmd}' control is unavailable on Windows; use the window or tray menu)"
+            ),
+        ),
+        Err(error) => emit_cli_and_exit(1, &format!("hushmic: {error}")),
+    }
+}
+
+fn cli_status(json: bool) -> (i32, String) {
+    match Instance::is_running() {
+        Ok(true) if json => (0, "{\"running\":true}".into()),
+        Ok(true) => (0, "hushmic is running (audio health not checked)".into()),
+        Ok(false) if json => (2, "{\"running\":false}".into()),
+        Ok(false) => (2, "hushmic is not running (start hushmic first)".into()),
+        Err(error) => (1, format!("hushmic: {error}")),
+    }
 }
 
 fn cli_devices(args: &[String]) -> (i32, String) {
@@ -435,7 +613,10 @@ fn cli_devices(args: &[String]) -> (i32, String) {
             let json = words.len() == 2;
             let cfg = Config::load();
             match devices::enumerate_microphones() {
-                Ok(mics) => (0, config_cli::render_devices(&mics, cfg.mic.as_deref(), json)),
+                Ok(mics) => (
+                    0,
+                    config_cli::render_devices(&mics, cfg.mic.as_deref(), json),
+                ),
                 Err(e) => (1, format!("hushmic: {e}")),
             }
         }
@@ -493,9 +674,7 @@ fn cli_config(args: &[String]) -> (i32, String) {
     let res = match words.as_slice() {
         ["config"] => config_cli::offline_get(&cfg, None, false, device.as_deref()),
         ["config", "--json"] => config_cli::offline_get(&cfg, None, true, device.as_deref()),
-        ["config", "get", k] => {
-            config_cli::offline_get(&cfg, Some(k), false, device.as_deref())
-        }
+        ["config", "get", k] => config_cli::offline_get(&cfg, Some(k), false, device.as_deref()),
         ["config", "get", k, "--json"] => {
             config_cli::offline_get(&cfg, Some(k), true, device.as_deref())
         }
@@ -522,7 +701,8 @@ enum Help {
 
 fn help_request(args: &[String]) -> Help {
     let is_help = |a: &String| a == "--help" || a == "-h";
-    let unknown = |w: &str| Help::Unknown(format!("hushmic: no command '{w}' (see hushmic --help)"));
+    let unknown =
+        |w: &str| Help::Unknown(format!("hushmic: no command '{w}' (see hushmic --help)"));
     match args {
         [] => Help::None,
         [h] if is_help(h) || h == "help" => Help::Text(usage_text()),
@@ -607,7 +787,9 @@ fn usage_text() -> String {
                                command's own help)
 
 control:
-       hushmic status [--json]
+       hushmic status [--json]      check whether the app is running
+
+control commands currently unavailable on Windows:
        hushmic mode [STATE]         suppress|bypass|mute|off
        hushmic toggle mute|bypass
        hushmic unmute-to suppress|bypass
@@ -642,9 +824,12 @@ exit codes: 0 ok, 1 usage error or failed, 2 not running (control commands),
     #[cfg(feature = "speakers")]
     let text = text
         .replace(
+            "       hushmic profile reset DEVICE\n",
+            "       hushmic profile reset DEVICE\n       hushmic speakers [on|off]\n",
+        )
+        .replace(
             "       hushmic devices [--json]",
             "       hushmic devices outputs [--json]  outputs usable as `speakers.output`
-       hushmic speakers [on|off]
        hushmic devices [--json]",
         )
         .replace(

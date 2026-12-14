@@ -59,6 +59,7 @@ impl Feed {
 
 type Wake = Arc<dyn Fn() + Send + Sync>;
 
+#[cfg_attr(windows, derive(Clone))]
 enum Sink {
     Daemon(mpsc::Sender<Action>),
     Mock(Arc<Mutex<AppState>>, Wake),
@@ -72,6 +73,7 @@ struct Log {
     refused: Vec<(Action, String)>,
 }
 
+#[cfg_attr(windows, derive(Clone))]
 pub struct Link {
     feed: Feed,
     sink: Sink,
@@ -116,6 +118,12 @@ impl InProcessBackend {
     /// Request a UI repaint without changing the snapshot.
     pub fn wake(&self) {
         (self.wake)();
+    }
+
+    /// Clone a lightweight wakeup callback backed by the shared notifier.
+    pub fn wake_fn(&self) -> impl Fn() + Send + Sync + Clone + 'static {
+        let wake = Arc::clone(&self.wake);
+        move || (wake)()
     }
 }
 

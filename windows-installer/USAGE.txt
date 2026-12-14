@@ -12,9 +12,15 @@ The setting starts at 0 dB and saves separately for each microphone.
 Speak at your normal and loudest levels while watching Output peak.
 If the clipping warning appears, lower Output gain.
 
-Closing the window hides HushMic from the taskbar when its tray icon is
-available. Choose Show HushMic in the tray menu to reopen the window.
+At sign-in HushMic starts in the tray. Choose Show HushMic in the tray
+menu and minimize the window to keep its taskbar button. Closing the
+window returns HushMic to the tray while filtering continues.
 Choose Quit HushMic in that menu to exit the app and stop capture.
+
+Replay keeps up to ten seconds of microphone audio in memory while Live
+or the setup microphone test is open. Leaving the screen or minimizing
+the window releases that audio. Filtering uses short working buffers and
+continues without Replay history.
 
 To filter app playback, open Speakers. Choose a virtual playback cable and a
 physical speaker or headset, then turn on speaker cleaning. In the app you

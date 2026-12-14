@@ -10,6 +10,8 @@ use std::sync::{mpsc, Arc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+
 use hushmic_core::output_gain::normalize_output_gain_db;
 use hushmic_core::types::{AudioSource, EngineTier, Look, NotifyProblem, RunMode};
 use hushmic_denoiser::{Inference as DenoiserInference, Mode as DspMode};
@@ -225,6 +227,25 @@ struct State {
     speakers_hold: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RouteIdentity {
+    microphone: Option<String>,
+    cable: Option<CablePair>,
+}
+
+fn resolve_microphone(
+    cfg: &Config,
+    mics: &[AudioSource],
+    default_mic: Option<&str>,
+) -> Option<String> {
+    cfg.mic
+        .as_deref()
+        .filter(|selected| mics.iter().any(|mic| mic.name == *selected))
+        .or_else(|| default_mic.filter(|id| mics.iter().any(|mic| mic.name == *id)))
+        .map(str::to_owned)
+        .or_else(|| mics.first().map(|mic| mic.name.clone()))
+}
+
 impl State {
     fn files_engine_choice(cfg: &Config, ffmpeg: &Option<Ffmpeg>) -> EngineChoice {
         EngineChoice {
@@ -239,14 +260,14 @@ impl State {
     }
 
     fn resolved_mic_id(&self) -> Option<String> {
-        if let Some(selected) = self.cfg.mic.as_deref() {
-            if self.mics.iter().any(|m| m.name == selected) {
-                return Some(selected.to_string());
-            }
+        resolve_microphone(&self.cfg, &self.mics, self.default_mic.as_deref())
+    }
+
+    fn route_identity(&self) -> RouteIdentity {
+        RouteIdentity {
+            microphone: self.resolved_mic_id(),
+            cable: self.cable.clone(),
         }
-        self.default_mic
-            .clone()
-            .or_else(|| self.mics.first().map(|m| m.name.clone()))
     }
 
     fn effective_fallback(&self) -> bool {
@@ -274,11 +295,23 @@ impl State {
         }
     }
 
+    fn note_route_change(&mut self, previous_route: &RouteIdentity) {
+        let current_route = self.route_identity();
+        if *previous_route != current_route {
+            if self.engine.is_some() {
+                self.audio_dirty = true;
+            } else if current_route.microphone.is_some() && current_route.cable.is_some() {
+                self.retry_at = None;
+            }
+        }
+    }
+
     fn poll_slow(&mut self) {
         self.look = registry::system_look();
         if !self.opts.probe_audio {
             return;
         }
+        let previous_route = self.route_identity();
         if let Ok(mics) = enumerate_microphones() {
             for (idx, m) in mics.iter().enumerate() {
                 self.seen.insert(m.name.clone(), m.description.clone());
@@ -291,10 +324,6 @@ impl State {
         }
         match cable_health() {
             CableHealth::Ready(pair) => {
-                let prev = self.cable.as_ref().map(|p| p.adapter_id.clone());
-                if prev.as_deref() != Some(pair.adapter_id.as_str()) {
-                    self.audio_dirty = true;
-                }
                 self.cable = Some(pair);
                 self.cable_error = None;
             }
@@ -314,6 +343,7 @@ impl State {
                 self.cable_error = Some(e);
             }
         }
+        self.note_route_change(&previous_route);
         if self.cfg.enabled && self.engine.is_some() {
             if let Some(pair) = self.cable.as_ref() {
                 let ListenerSnapshot { apps, .. } = listeners::enumerate(&pair.capture_id);
@@ -451,11 +481,7 @@ impl State {
         } else {
             None
         };
-        let wake_fn = {
-            // InProcessBackend is not Clone; wake safely via lightweight closure
-            || {}
-        };
-        let _ = backend;
+        let wake_fn = backend.wake_fn();
         self.speakers.sync_spec(spec, &wake_fn);
     }
 
@@ -864,6 +890,23 @@ impl State {
     }
 }
 
+struct MtaComGuard(bool);
+
+impl MtaComGuard {
+    fn init() -> Self {
+        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        Self(hr.is_ok())
+    }
+}
+
+impl Drop for MtaComGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
 fn run_loop(
     cfg: Config,
     ui: UiState,
@@ -872,6 +915,7 @@ fn run_loop(
     stop: Arc<AtomicBool>,
     quit_requested: Arc<AtomicBool>,
 ) {
+    let _com = MtaComGuard::init();
     let ffmpeg = if opts.probe_audio {
         Ffmpeg::find()
     } else {
@@ -975,6 +1019,7 @@ fn run_loop(
                 st.last_error = Some(err);
                 st.retry_at = Some(Instant::now() + Duration::from_secs(1));
                 st.why = Start::Recovery;
+                st.last_slow_poll = Instant::now() - SLOW_POLL_INTERVAL;
             }
         }
 
@@ -996,6 +1041,10 @@ fn run_loop(
         }
     }
 
+    // Quit may not produce a new snapshot. Wake the window or the tray pump.
+    if quit_requested.load(Ordering::Acquire) {
+        backend.wake();
+    }
     st.stop_engine();
     #[cfg(feature = "speakers")]
     {
@@ -1009,6 +1058,161 @@ mod tests {
     use super::*;
     use crate::appstate::{Page, Strength};
     use crate::window::link::Link;
+
+    fn mic(name: &str) -> AudioSource {
+        AudioSource {
+            name: name.into(),
+            description: name.into(),
+        }
+    }
+
+    fn route(
+        cfg: &Config,
+        names: &[&str],
+        default_mic: Option<&str>,
+        cable: Option<CablePair>,
+    ) -> RouteIdentity {
+        let mics: Vec<_> = names.iter().map(|name| mic(name)).collect();
+        RouteIdentity {
+            microphone: resolve_microphone(cfg, &mics, default_mic),
+            cable,
+        }
+    }
+
+    #[test]
+    fn route_identity_tracks_followed_windows_default_changes() {
+        let cfg = Config::default();
+        let before = route(&cfg, &["mic-a", "mic-b"], Some("mic-a"), None);
+        let after = route(&cfg, &["mic-a", "mic-b"], Some("mic-b"), None);
+        assert_ne!(before, after);
+        assert_eq!(before.microphone.as_deref(), Some("mic-a"));
+        assert_eq!(after.microphone.as_deref(), Some("mic-b"));
+    }
+
+    #[test]
+    fn route_identity_tracks_fallback_and_restored_preferred_microphone() {
+        let mut cfg = Config::default();
+        cfg.mic = Some("preferred".into());
+        let fallback = route(&cfg, &["fallback"], Some("fallback"), None);
+        let restored = route(&cfg, &["preferred", "fallback"], Some("fallback"), None);
+        assert_ne!(fallback, restored);
+        assert_eq!(fallback.microphone.as_deref(), Some("fallback"));
+        assert_eq!(restored.microphone.as_deref(), Some("preferred"));
+        assert_eq!(restored, route(&cfg, &["preferred", "fallback"], Some("preferred"), None));
+        assert_eq!(fallback, route(&cfg, &["fallback"], Some("disconnected"), None));
+    }
+
+    #[test]
+    fn route_identity_tracks_cable_endpoint_changes_on_same_adapter() {
+        let cfg = Config::default();
+        let before = route(
+            &cfg,
+            &["mic"],
+            Some("mic"),
+            Some(CablePair {
+                capture_id: "capture-1".into(),
+                render_id: "render-1".into(),
+                adapter_id: "adapter".into(),
+            }),
+        );
+        let after = route(
+            &cfg,
+            &["mic"],
+            Some("mic"),
+            Some(CablePair {
+                capture_id: "capture-2".into(),
+                render_id: "render-2".into(),
+                adapter_id: "adapter".into(),
+            }),
+        );
+        assert_ne!(before, after);
+    }
+
+    fn test_state(mics: &[&str], default_mic: Option<&str>, cable: Option<CablePair>) -> State {
+        let cfg = Config::default();
+        let ui = UiState::default();
+        let opts = RuntimeOptions {
+            probe_audio: false,
+            persist: false,
+            ..RuntimeOptions::default()
+        };
+        let (tx, _rx) = mpsc::channel();
+        let spawner = Box::new(Processes::this_binary(move |ev| {
+            let _ = tx.send(ev);
+        }));
+        let jobs = Jobs::new(
+            std::env::temp_dir(),
+            State::files_engine_choice(&cfg, &None),
+            spawner,
+        );
+        State {
+            cfg,
+            ui,
+            opts,
+            mode: RunMode::Suppress,
+            unmute_to: RunMode::Suppress,
+            lifecycle: Lifecycle::default(),
+            generation: 0,
+            why: Start::Launch,
+            engine: None,
+            last_error: None,
+            retry_at: None,
+            mics: mics.iter().map(|name| mic(name)).collect(),
+            seen: HashMap::new(),
+            slots: HashMap::new(),
+            default_mic: default_mic.map(str::to_owned),
+            cable,
+            cable_error: None,
+            using: Vec::new(),
+            mic_clipping: false,
+            ui_focused: false,
+            ui_shows: None,
+            look: registry::system_look(),
+            jobs,
+            notifier: Notifier::new(),
+            last_slow_poll: Instant::now(),
+            audio_dirty: false,
+            #[cfg(feature = "speakers")]
+            speakers: SpeakerPoller::default(),
+            #[cfg(feature = "speakers")]
+            speaker_outputs: Vec::new(),
+            #[cfg(feature = "speakers")]
+            speaker_default: None,
+            #[cfg(feature = "speakers")]
+            speakers_hold: false,
+        }
+    }
+
+    #[test]
+    fn route_change_clears_retry_backoff_only_when_a_usable_route_exists() {
+        let pair = CablePair {
+            capture_id: "cap".into(),
+            render_id: "ren".into(),
+            adapter_id: "adp".into(),
+        };
+        let mut st = test_state(&["mic-a", "mic-b"], Some("mic-a"), Some(pair.clone()));
+        let backoff = Instant::now() + Duration::from_secs(5);
+        st.retry_at = Some(backoff);
+
+        let prev = st.route_identity();
+        st.mics = vec![mic("mic-b")];
+        st.default_mic = Some("mic-b".into());
+        st.note_route_change(&prev);
+        assert!(st.retry_at.is_none());
+
+        // Switching to no available microphone must keep retry backoff intact.
+        st.retry_at = Some(backoff);
+        let prev = st.route_identity();
+        st.mics.clear();
+        st.default_mic = None;
+        st.note_route_change(&prev);
+        assert_eq!(st.retry_at, Some(backoff));
+
+        // Unchanged route must also keep backoff intact.
+        let prev = st.route_identity();
+        st.note_route_change(&prev);
+        assert_eq!(st.retry_at, Some(backoff));
+    }
 
     #[test]
     fn runtime_applies_gain_strength_mode_and_quit() {
@@ -1025,7 +1229,10 @@ mod tests {
             files_cache_dir: Some(cache.clone()),
         };
         let initial = WindowsRuntime::initial_state(&cfg, &ui, &opts);
-        let (link, backend) = Link::in_process(initial, || {});
+        let (wakes, events) = std::sync::mpsc::channel();
+        let (link, backend) = Link::in_process(initial, move || {
+            let _ = wakes.send(());
+        });
         let mut handle = WindowsRuntime::start(cfg, ui, backend, opts).unwrap();
 
         link.send(Action::SetOutputGain(12.0));
@@ -1046,13 +1253,18 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
 
-        link.send(Action::Quit);
+        // Closing the last window must not disconnect the background runtime.
+        let tray_link = link.clone();
+        drop(link);
+        while events.try_recv().is_ok() {}
+        tray_link.send(Action::FilesAskQuit);
         let deadline = Instant::now() + Duration::from_secs(3);
         while !handle.quit_requested() {
             assert!(Instant::now() < deadline, "runtime did not honor Quit action");
             thread::sleep(Duration::from_millis(10));
         }
         handle.shutdown();
+        assert!(events.try_recv().is_ok(), "tray pump must wake on quit");
         let _ = std::fs::remove_dir_all(&cache);
     }
 }

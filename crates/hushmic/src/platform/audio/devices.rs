@@ -6,6 +6,7 @@ use hushmic_core::types::AudioSource;
 use super::cable::{
     base_cable_registered, cable_for_endpoint, validate_pair, EndpointRecord, Flow,
 };
+use super::wasapi_id::device_id;
 
 /// Verified virtual cable capture + render endpoint pair sharing one PnP adapter.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -34,7 +35,7 @@ pub fn enumerate_microphones() -> Result<Vec<AudioSource>, String> {
         .map_err(|e| format!("enumerating WASAPI capture devices: {e}"))?;
     let mut out = Vec::new();
     for dev in captures {
-        let Ok(id) = dev.id() else { continue };
+        let Ok(id) = device_id(&dev) else { continue };
         let native = id.1.clone();
         if cable_for_endpoint(&native).ok().flatten().is_some() {
             continue;
@@ -59,8 +60,7 @@ pub fn default_microphone_id() -> Result<Option<String>, String> {
     let Some(dev) = host.default_input_device() else {
         return Ok(None);
     };
-    let id = dev
-        .id()
+    let id = device_id(&dev)
         .map_err(|e| format!("reading default microphone ID: {e}"))?;
     if cable_for_endpoint(&id.1).ok().flatten().is_some() {
         return Ok(None);
@@ -103,16 +103,16 @@ pub fn cable_health() -> CableHealth {
 }
 
 pub fn find_capture_device(id: &str) -> Result<cpal::Device, String> {
+    let target = id.strip_prefix("wasapi:").unwrap_or(id);
     let host = cpal::host_from_id(cpal::HostId::Wasapi)
         .map_err(|e| format!("WASAPI host unavailable: {e}"))?;
     let devices = host
         .input_devices()
         .map_err(|e| format!("enumerating WASAPI capture devices: {e}"))?;
     for dev in devices {
-        let dev_id = dev
-            .id()
+        let dev_id = device_id(&dev)
             .map_err(|e| format!("reading capture endpoint ID: {e}"))?;
-        if dev_id.to_string() == id || dev_id.1 == id {
+        if dev_id.1 == target {
             return Ok(dev);
         }
     }
@@ -120,16 +120,16 @@ pub fn find_capture_device(id: &str) -> Result<cpal::Device, String> {
 }
 
 pub fn find_render_device(id: &str) -> Result<cpal::Device, String> {
+    let target = id.strip_prefix("wasapi:").unwrap_or(id);
     let host = cpal::host_from_id(cpal::HostId::Wasapi)
         .map_err(|e| format!("WASAPI host unavailable: {e}"))?;
     let devices = host
         .output_devices()
         .map_err(|e| format!("enumerating WASAPI render devices: {e}"))?;
     for dev in devices {
-        let dev_id = dev
-            .id()
+        let dev_id = device_id(&dev)
             .map_err(|e| format!("reading render endpoint ID: {e}"))?;
-        if dev_id.to_string() == id || dev_id.1 == id {
+        if dev_id.1 == target {
             return Ok(dev);
         }
     }
@@ -149,7 +149,7 @@ fn inspect_endpoints(host: &cpal::Host, flow: Flow) -> Result<Vec<EndpointRecord
     };
     let mut records = Vec::new();
     for dev in devices {
-        let Ok(id) = dev.id() else { continue };
+        let Ok(id) = device_id(&dev) else { continue };
         let cable = cable_for_endpoint(&id.1).ok().flatten();
         records.push(EndpointRecord {
             id: id.to_string(),
