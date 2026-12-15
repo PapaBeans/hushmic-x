@@ -64,7 +64,7 @@ Download prebuilt installers from [GitHub Releases](https://github.com/PapaBeans
 ## Documentation & Localization
 
 - [Usage Guide](docs/usage.md) · [Linux Install Guide](docs/install.md) · [Headless / Service Mode](docs/headless.md) · [Troubleshooting](docs/troubleshooting.md)
-- [Windows Installer Notes](windows-installer/README.md)
+- [Windows Usage & Troubleshooting](docs/windows.md) · [Windows Installer Notes](windows-installer/README.md)
 - [Translations](TRANSLATING.md)
 
 ## License & Attribution
